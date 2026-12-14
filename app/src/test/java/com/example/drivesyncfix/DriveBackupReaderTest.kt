@@ -37,6 +37,7 @@ class DriveBackupReaderTest {
         val result = reader.snapshot("root", {}, {})
         assertEquals(setOf("notes.txt", "Camera/photo.jpg"), result.files.keys)
         assertEquals(100L, result.folders["Camera"]?.bytes)
+        assertEquals("photo", result.files["Camera/photo.jpg"]?.single()?.id)
         assertEquals(1, result.folders[""]?.files)
         assertTrue(urls.any { it.contains("pageToken=second-page") })
         assertEquals(4, urls.size)
@@ -74,4 +75,12 @@ class DriveBackupReaderTest {
         reader.snapshot("root", {}, {})
         Unit
     }
+    @Test fun preservesDownloadRestrictionsForRestorePlanning() = runBlocking {
+        val (reader, _) = reader(200 to root, 200 to """{"files":[{"id":"locked","name":"locked.pdf","mimeType":"application/pdf","size":"5","md5Checksum":"abc","capabilities":{"canDownload":false}}]}""")
+        val file = reader.snapshot("root", {}, {}).files["locked.pdf"]!!.single()
+        assertEquals("locked", file.id)
+        assertEquals("application/pdf", file.mimeType)
+        assertFalse(file.canDownload)
+    }
+
 }

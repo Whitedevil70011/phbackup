@@ -42,7 +42,7 @@ class DriveBackupReader internal constructor(private val drive: Drive) {
                 val result = drive.files().list()
                     .setQ("'${id.replace("'", "\\'")}' in parents and trashed = false")
                     .setPageSize(1000).setPageToken(token)
-                    .setFields("nextPageToken,incompleteSearch,files(id,name,mimeType,size,md5Checksum)")
+                    .setFields("nextPageToken,incompleteSearch,files(id,name,mimeType,size,md5Checksum,capabilities(canDownload))")
                     .execute()
                 if (result.incompleteSearch == true) throw IOException("Drive returned an incomplete listing")
                 for (file in result.files.orEmpty()) {
@@ -55,7 +55,7 @@ class DriveBackupReader internal constructor(private val drive: Drive) {
                         folders.getOrPut(relative) { FolderTotal() }
                         pending.add(file.id to relative)
                     } else {
-                        files.getOrPut(relative) { mutableListOf() }.add(BackupVerifier.RemoteFile(file.getSize(), file.md5Checksum))
+                        files.getOrPut(relative) { mutableListOf() }.add(BackupVerifier.RemoteFile(file.getSize(), file.md5Checksum, file.id, file.mimeType.orEmpty(), file.capabilities?.canDownload != false))
                         folders.getOrPut(path) { FolderTotal() }.apply {
                             this.files++
                             bytes += file.getSize() ?: 0L
@@ -71,7 +71,7 @@ class DriveBackupReader internal constructor(private val drive: Drive) {
 
     companion object {
         private const val FOLDER = "application/vnd.google-apps.folder"
-        private fun service(context: Context): Drive = Drive.Builder(NetHttpTransport(), GsonFactory.getDefaultInstance()) { request ->
+        internal fun service(context: Context): Drive = Drive.Builder(NetHttpTransport(), GsonFactory.getDefaultInstance()) { request ->
             request.headers.authorization = "Bearer ${AuthManager.getFreshAccessToken(context)}"
             request.connectTimeout = 30_000
             request.readTimeout = 30_000

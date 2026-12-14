@@ -129,6 +129,7 @@ class MainActivity : AppCompatActivity() {
                 R.id.nav_status -> { switchTab(0); true }
                 R.id.nav_folders -> { switchTab(1); true }
                 R.id.nav_history -> { switchTab(2); true }
+                R.id.nav_restore -> { startActivity(Intent(this, DriveRestoreActivity::class.java)); false }
                 else -> false
             }
         }

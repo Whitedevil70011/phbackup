@@ -19,6 +19,12 @@ Built to solve the #1 problem with lightweight sync apps: **large files (>20 MB)
 
 ## ✨ Key Features
 
+### ☁️ → 📱 Drive to Phone (v1.5.0)
+- Open the separate **Drive → Phone** section, paste a Drive folder link/ID (or choose a saved sync source), and select a phone destination. The selected Drive folder’s **contents** are restored directly into that destination with subfolders preserved, including empty folders.
+- **Avoid repeat downloads:** files already at the intended relative path are compared by exact size and MD5 and skipped when they match. Different files with the same name are kept and reported as conflicts. Identical duplicate Drive entries are restored once; different duplicate entries or ambiguous folders are reported for review. Identical content at another path does not replace the intended folder structure.
+- **Verified and resumable:** downloads use tracked temporary files, retry interrupted transfers with byte ranges, and check size and MD5 before final save. Start again with the same source, account and destination to resume partials and skip completed matching files. Low space, lost access and incomplete listings cannot produce an all-files-restored claim. Review or export the restore CSV for skipped, conflicting, unsupported or failed items.
+- Choose phone/SD-card storage with Android’s folder picker. On Android 11+ with all-files access already granted, the built-in browser can also select internal-storage root or create a destination folder. Google Docs/Sheets/Slides and shortcuts are reported as unsupported; this restores original uploaded files, not phone settings or private app data. Drive files are never modified by restore.
+
 ### 🛡️ Verify Backup (v1.4.0)
 - Open **Status → Verify Backup → Start verification** after uploads finish. The app independently checks your configured folders against Drive by **relative path, exact byte size and MD5 content checksum**. It does not trust upload history, download the backup, or modify phone/Drive files.
 - See matched files and problems, then **export the detailed CSV report** for missing, different, unreadable, changed or ambiguous files, exclusions, Drive-only files, and direct-child file counts/byte totals for each folder. Duplicate Drive names and incomplete listings cannot produce a successful full check.
@@ -67,7 +73,7 @@ Sync Drive is ready to use out-of-the-box on any Android device (Android 8.0+ / 
 ### 1. Download & Install
 Download the latest APK directly onto your Android device:
 
-👉 **[Download SyncDrive v1.4.0 APK](https://github.com/adityakumar027/Sync-Drive/releases/download/v1.4.0/SyncDrive-v1.4.apk)**
+👉 **[Download SyncDrive v1.5.0 APK](https://github.com/adityakumar027/Sync-Drive/releases/download/v1.5.0/SyncDrive-v1.5.apk)**
 
 *(Or download `SyncDrive.apk` from the [Latest GitHub Release](https://github.com/adityakumar027/Sync-Drive/releases/latest)).*
 

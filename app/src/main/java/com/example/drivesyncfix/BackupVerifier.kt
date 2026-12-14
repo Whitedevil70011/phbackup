@@ -9,7 +9,10 @@ import java.util.ArrayDeque
 /** Shared-storage verification only. Never writes to a source file or Drive. */
 object BackupVerifier {
     data class LocalFile(val file: File, val path: String)
-    data class RemoteFile(val size: Long?, val md5: String?)
+    data class RemoteFile(
+        val size: Long?, val md5: String?, val id: String = "",
+        val mimeType: String = "", val canDownload: Boolean = true
+    )
     data class Issue(val path: String, val status: String, val detail: String)
     data class Inventory(val files: List<LocalFile>, val issues: List<Issue>)
     data class Verdict(val status: String, val detail: String = "", val localMd5: String = "")

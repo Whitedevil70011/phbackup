@@ -1,7 +1,7 @@
 # Privacy Policy for Sync Drive
 
 **Effective Date:** October 18, 2026  
-**Last Updated:** October 18, 2026
+**Last Updated:** December 14, 2026
 
 Sync Drive ("we", "our", or "the app") is an open-source Android application designed to mirror local device folders to your Google Drive account.
 
@@ -13,16 +13,17 @@ We value your privacy. This policy outlines how your information is handled when
 
 ### Google Account & Drive Access
 - **Google Sign-In & Authentication:** The app uses Google Sign-In to authenticate your account and obtain an OAuth2 access token. We access your email address and profile identity solely to display your active account in the application.
-- **Google Drive Data (`https://www.googleapis.com/auth/drive`):** The app accesses your Google Drive solely to upload files and mirror folder structures from your local device to the destination Drive folders you specify.
-- **Local Device Storage:** The app requests storage permissions exclusively to scan, read, and upload the folders and files that you select for synchronization.
+- **Google Drive Data (`https://www.googleapis.com/auth/drive`):** The app accesses the Drive folders you specify to upload files, list metadata, compare content checksums, and download original files into a phone destination you select using Drive → Phone. Restore does not modify or delete Drive files.
+- **Local Device Storage:** The app requests storage permissions exclusively to scan, read, and upload the folders and files you select, and create verified restored files in the phone destination you choose. Existing different files are kept as conflicts.
 
 ---
 
 ## 2. Data Storage and Transfer
 
-- **Direct Communication:** All file transfers and API requests occur directly between your Android device and Google's official servers (`https://www.googleapis.com`).
+- **Direct Communication:** All file transfers and Drive API requests occur directly between your Android device and Google's official servers (`https://www.googleapis.com`).
 - **No Third-Party Servers:** We do **not** operate any intermediary servers, databases, or analytics services. Your files, access tokens, and metadata are **never** transmitted to us or any third party.
-- **Local Storage:** The app stores your sync configurations, folder IDs, and sync history (file names, upload timestamps, and error messages) locally on your device in a private SQLite database.
+- **Local Storage:** The app stores sync configurations and upload history in a private SQLite database. Restore destination grants, tracked partial-download identifiers, and recent verification/restore CSV reports are stored locally. Partial downloads remain in the chosen phone destination so interrupted restores can resume; clearing app data removes their tracking, not those destination files.
+- **Announcements:** The app requests a public announcement file from GitHub. Google tokens, backup filenames and file contents are not sent with that request; GitHub receives ordinary network request information such as the IP address.
 
 ---
 
