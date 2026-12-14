@@ -16,4 +16,29 @@
     <string name="sync_idle">Idle</string>
     <string name="sync_complete">Sync Complete</string>
     <string name="syncing">Syncing…</string>
+    <string name="verify_backup">Verify Backup</string>
+    <string name="verify_heading">Check your backup with confidence</string>
+    <string name="verify_description">Compare every included phone file with Google Drive by folder path, exact size and content checksum. Your files stay untouched.</string>
+    <string name="verify_card_description">Check that your phone files match their copies on Drive.</string>
+    <string name="verify_cancel">Cancel verification</string>
+    <string name="verify_ready">Ready to verify</string>
+    <string name="verify_initial_result">No verification result yet. Run a check to see matched files and anything that needs attention.</string>
+    <string name="verify_export">Export detailed CSV report</string>
+    <string name="verify_scope_note">Coverage: your configured sync folders and upload rules. Hidden files, excluded directories, empty files, private app data and unselected folders are not verified. Excluded directory contents are not counted. This is not a complete phone backup or a guarantee that it is safe to reset. Test restoring important files separately.</string>
+    <string name="verify_confirm">This reads every included file on your phone and compares its MD5 checksum with Drive. It does not download your backup or change any files.
+
+Large backups can take hours. Keep your phone charged and connected. Finish uploads and avoid editing source files during the check.</string>
+    <string name="verify_later">Later</string>
+    <string name="verify_start">Start verification</string>
+    <string name="verify_running">Verification in progress</string>
+    <string name="verify_waiting">Waiting to start. A network connection is required.</string>
+    <string name="verify_matches">All included files match</string>
+    <string name="verify_attention">Review your verification report</string>
+    <string name="verify_incomplete">Verification incomplete</string>
+    <string name="verify_cancelled">This run was cancelled. Partial results do not verify the whole backup. Start a new verification when ready.</string>
+    <string name="verify_interrupted">Verification did not finish. Start a new check to verify your backup.</string>
+    <string name="verify_exported">Verification report exported</string>
+    <string name="verify_report_missing">This report is no longer available. Run verification again.</string>
+    <string name="announcement_later">Later</string>
+    <string name="announcement_release">View update</string>
 </resources>
