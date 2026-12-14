@@ -1,0 +1,9 @@
+{
+  "enabled": true,
+  "id": "backup-verification-v1.4.0",
+  "minVersionCode": 5,
+  "maxVersionCode": 5,
+  "title": "Backup verification is ready",
+  "message": "You can now compare your phone files with Google Drive by path, size and content checksum. Open Verify Backup on the Status tab, then export the report to review missing, different or excluded items. This checks selected sync folders, not a complete phone backup. Test restoring important files before resetting your phone.",
+  "updateUrl": ""
+}

@@ -19,6 +19,13 @@ Built to solve the #1 problem with lightweight sync apps: **large files (>20 MB)
 
 ## ✨ Key Features
 
+### 🛡️ Verify Backup (v1.4.0)
+- Open **Status → Verify Backup → Start verification** after uploads finish. The app independently checks your configured folders against Drive by **relative path, exact byte size and MD5 content checksum**. It does not trust upload history, download the backup, or modify phone/Drive files.
+- See matched files and problems, then **export the detailed CSV report** for missing, different, unreadable, changed or ambiguous files, exclusions, Drive-only files, and direct-child file counts/byte totals for each folder. Duplicate Drive names and incomplete listings cannot produce a successful full check.
+- Keep the phone charged and connected; checking a large backup reads every included local file and can take hours. Avoid changing files or running uploads during verification. Interrupted checks are marked incomplete; start a new check to finish verification.
+- **Coverage is limited to selected sync folders and the existing upload rules.** Hidden/excluded files, empty files, private app data and unselected folders are not verified. Excluded directories are reported without counting their contents. A matching result is not a full phone backup; test restoring important files and back up app data before a factory reset.
+- **Announcements:** v1.4.0 and later check the public [`announcements.json`](announcements.json) on opening and show each enabled notice once per ID, within its version-code range. Maintainers can change the ID, title, message and optional GitHub release URL for future notices. Offline or invalid notices do not block the app. Older installed versions must first be updated manually; no remote APK installation occurs.
+
 ### 🚀 Resilient Upload Engine
 - **Resumable chunked uploads**: Uploads in 8 MB chunks; if interrupted, resumes from the last byte without restarting from scratch.
 - **Direct upload optimization**: Files under 5 MB use direct multipart upload for maximum speed.
@@ -60,7 +67,7 @@ Sync Drive is ready to use out-of-the-box on any Android device (Android 8.0+ / 
 ### 1. Download & Install
 Download the latest APK directly onto your Android device:
 
-👉 **[Download SyncDrive v1.3.0 APK](https://github.com/adityakumar027/Sync-Drive/releases/download/v1.3.0/SyncDrive-v1.3.apk)**
+👉 **[Download SyncDrive v1.4.0 APK](https://github.com/adityakumar027/Sync-Drive/releases/download/v1.4.0/SyncDrive-v1.4.apk)**
 
 *(Or download `SyncDrive.apk` from the [Latest GitHub Release](https://github.com/adityakumar027/Sync-Drive/releases/latest)).*
 

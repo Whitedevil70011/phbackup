@@ -97,7 +97,7 @@ class FileScanner(
     }
 
     /** Check if a directory should be skipped */
-    private fun isDirExcluded(dir: File): Boolean {
+    internal fun isDirExcluded(dir: File): Boolean {
         val name = dir.name
 
         // Skip hidden directories (starting with .)
@@ -113,7 +113,7 @@ class FileScanner(
     }
 
     /** Check if a file should be skipped */
-    private fun isFileExcluded(file: File): Boolean {
+    internal fun isFileExcluded(file: File): Boolean {
         val name = file.name
         val ext = file.extension.lowercase()
 

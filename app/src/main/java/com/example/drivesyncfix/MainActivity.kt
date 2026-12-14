@@ -27,6 +27,8 @@ import com.example.drivesyncfix.databinding.ActivityMainBinding
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import java.io.File
 import java.util.concurrent.TimeUnit
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import kotlinx.coroutines.*
 
 class MainActivity : AppCompatActivity() {
 
@@ -36,6 +38,8 @@ class MainActivity : AppCompatActivity() {
     private var allHistoryLogs = listOf<SyncLog>()
     private val db by lazy { SyncDatabase.getInstance(this) }
     private var isSyncing = false
+    private val announcementScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var announcementChecked = false
 
     private val signInLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -99,6 +103,10 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        binding.btnVerifyBackup.setOnClickListener {
+            startActivity(Intent(this, BackupVerificationActivity::class.java))
+        }
+
         binding.btnScheduleDaily.setOnClickListener { scheduleDailySync() }
         binding.btnThemeToggle.setOnClickListener { showThemeSelectionDialog() }
         setupPeriodicSyncUi()
@@ -138,9 +146,45 @@ class MainActivity : AppCompatActivity() {
         updateSignInState()
         refreshPairsList()
         updateRetryFailedButton()
+        checkAnnouncement()
         if (binding.layoutTabHistory.visibility == View.VISIBLE) {
             loadHistoryTabLogs()
         }
+    }
+
+    private fun checkAnnouncement() {
+        if (announcementChecked) return
+        announcementChecked = true
+        announcementScope.launch {
+            val notice = withContext(Dispatchers.IO) {
+                runCatching { RemoteAnnouncements.fetch(applicationContext) }.getOrNull()
+            } ?: return@launch
+            val preferences = getSharedPreferences("announcements", Context.MODE_PRIVATE)
+            if (notice.id in preferences.getStringSet("dismissed_ids", emptySet()).orEmpty()) return@launch
+            if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                announcementChecked = false
+                return@launch
+            }
+            val dialog = MaterialAlertDialogBuilder(this@MainActivity)
+                .setTitle(notice.title).setMessage(notice.message)
+                .setNegativeButton(R.string.announcement_later, null)
+            notice.updateUrl?.let { url ->
+                dialog.setPositiveButton(R.string.announcement_release) { _, _ ->
+                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                        .onFailure { Toast.makeText(this@MainActivity, "Could not open release page", Toast.LENGTH_LONG).show() }
+                }
+            }
+            dialog.setOnDismissListener {
+                val dismissed = preferences.getStringSet("dismissed_ids", emptySet()).orEmpty().toMutableSet()
+                dismissed.add(notice.id)
+                preferences.edit().putStringSet("dismissed_ids", dismissed).apply()
+            }.show()
+        }
+    }
+
+    override fun onDestroy() {
+        announcementScope.cancel()
+        super.onDestroy()
     }
 
     private fun switchTab(tabIndex: Int) {

@@ -532,6 +532,26 @@
                     app:cornerRadius="26dp"
                     style="@style/Widget.Material3.Button" />
 
+                <com.google.android.material.card.MaterialCardView
+                    android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:layout_marginTop="14dp" app:cardCornerRadius="16dp" app:cardElevation="2dp"
+                    app:strokeWidth="1dp" app:strokeColor="?attr/colorOutlineVariant">
+                    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                        android:orientation="vertical" android:padding="16dp">
+                        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                            android:text="@string/verify_backup" android:textStyle="bold" android:textSize="16sp"
+                            android:textColor="?attr/colorPrimary" />
+                        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp" android:text="@string/verify_card_description"
+                            android:textColor="?android:textColorSecondary" android:textSize="13sp" />
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnVerifyBackup" style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="match_parent" android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp" android:text="@string/verify_backup"
+                            app:icon="@drawable/ic_verify_backup" />
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
                 <!-- ── Periodic Sync Scheduler Card with Visible ON/OFF Switch ── -->
                 <com.google.android.material.card.MaterialCardView
                     android:id="@+id/cardScheduleSync"
