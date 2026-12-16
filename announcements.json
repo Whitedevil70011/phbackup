@@ -1,9 +1,9 @@
 {
   "enabled": true,
-  "id": "sync-controls-v1.6.0",
+  "id": "original-uploads-auto-folders-v1.6.1",
   "minVersionCode": 5,
-  "maxVersionCode": 6,
-  "title": "SyncDrive v1.6 update available",
-  "message": "Update to v1.6 for working Cancel Sync controls on manual and scheduled uploads, a shared upload queue, clearer schedule results and safer retries. This update also adds Drive to Phone restore with size and checksum checks to skip matching files. Install the update over your existing app, then open it once to migrate your saved schedule. Android may delay background runs; check the new schedule details and app background settings if needed.",
-  "updateUrl": "https://github.com/adityakumar027/Sync-Drive/releases/tag/v1.6.0"
+  "maxVersionCode": 7,
+  "title": "SyncDrive v1.6.1 update available",
+  "message": "Restore the original v1.4 upload and filename/size matching behaviour while keeping scheduling and Cancel fixes. Duplicate Drive folders are now handled automatically: the app checks matching files across them and remembers a destination for new uploads. No folder picker, merging or deletion. Install over the existing app and open it once. Android may delay background schedules.",
+  "updateUrl": "https://github.com/adityakumar027/Sync-Drive/releases/tag/v1.6.1"
 }
