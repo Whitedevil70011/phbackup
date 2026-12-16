@@ -615,6 +615,12 @@
                                 android:layout_height="wrap_content" />
                         </LinearLayout>
 
+                        <TextView android:id="@+id/tvScheduleDetails" android:layout_width="match_parent" android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp" android:textSize="12sp" android:textColor="?android:textColorSecondary" />
+                        <com.google.android.material.button.MaterialButton android:id="@+id/btnBackgroundSettings"
+                            style="@style/Widget.Material3.Button.TextButton" android:layout_width="match_parent" android:layout_height="wrap_content"
+                            android:text="App background settings" />
+
                         <!-- Frequency & Network Options (visible when ON) -->
                         <LinearLayout
                             android:id="@+id/layoutScheduleOptions"

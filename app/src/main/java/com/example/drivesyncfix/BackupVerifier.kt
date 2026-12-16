@@ -9,8 +9,11 @@ import java.util.ArrayDeque
 /** Shared-storage verification only. Never writes to a source file or Drive. */
 object BackupVerifier {
     data class LocalFile(val file: File, val path: String)
-    data class RemoteFile(val size: Long?, val md5: String?)
-    data class Issue(val path: String, val status: String, val detail: String)
+    data class RemoteFile(
+        val size: Long?, val md5: String?, val id: String = "",
+        val mimeType: String = "", val canDownload: Boolean = true
+    )
+    data class Issue(val path: String, val status: String, val detail: String, val bytes: Long? = null)
     data class Inventory(val files: List<LocalFile>, val issues: List<Issue>)
     data class Verdict(val status: String, val detail: String = "", val localMd5: String = "")
 
@@ -40,16 +43,26 @@ object BackupVerifier {
             for (entry in entries) {
                 checkpoint()
                 val relative = entry.relativeTo(base).path
+                val metadata = try {
+                    java.nio.file.Files.readAttributes(entry.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                } catch (_: java.nio.file.NoSuchFileException) {
+                    issues.add(Issue(relative, "unreadable", "File disappeared before its metadata could be read")); continue
+                } catch (e: java.io.IOException) {
+                    issues.add(Issue(relative, "unreadable", "Could not read file metadata: ${e.message}")); continue
+                } catch (_: SecurityException) {
+                    issues.add(Issue(relative, "unreadable", "Permission denied reading file metadata")); continue
+                }
                 when {
-                    entry.isDirectory && scanner.isDirExcluded(entry) ->
-                        issues.add(Issue(relative, "excluded_directory", "Excluded by upload rules; subtree was not inspected"))
-                    entry.isDirectory -> pending.add(entry)
-                    entry.isFile && (entry.length() == 0L || scanner.isFileExcluded(entry)) ->
-                        issues.add(Issue(relative, "excluded_file", "Excluded by upload rules"))
-                    entry.isFile && entry.canonicalFile != entry.absoluteFile ->
-                        issues.add(Issue(relative, "unverifiable", "Linked file was not read"))
-                    entry.isFile -> files.add(LocalFile(entry, relative))
-                    else -> issues.add(Issue(relative, "unreadable", "Entry is inaccessible or no longer exists"))
+                    metadata.isSymbolicLink -> issues.add(Issue(relative, "unverifiable", "Linked entry was not followed"))
+                    metadata.isDirectory && scanner.isDirExcluded(entry) ->
+                        issues.add(Issue(relative, "excluded_directory", "Excluded directory; subtree was not inspected"))
+                    metadata.isDirectory -> pending.add(entry)
+                    metadata.isRegularFile && metadata.size() == 0L ->
+                        issues.add(Issue(relative, "excluded_file", "Empty file: Android reported 0 bytes at scan time; upload rules skip empty files", 0))
+                    metadata.isRegularFile && scanner.isFileExcluded(entry) ->
+                        issues.add(Issue(relative, "excluded_file", scanner.exclusionReason(entry).orEmpty(), metadata.size()))
+                    metadata.isRegularFile -> files.add(LocalFile(entry, relative))
+                    else -> issues.add(Issue(relative, "unreadable", "Entry is not a readable regular file"))
                 }
             }
         }

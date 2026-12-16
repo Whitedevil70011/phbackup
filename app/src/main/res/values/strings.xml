@@ -41,4 +41,27 @@ Large backups can take hours. Keep your phone charged and connected. Finish uplo
     <string name="verify_report_missing">This report is no longer available. Run verification again.</string>
     <string name="announcement_later">Later</string>
     <string name="announcement_release">View update</string>
+    <string name="restore_tab">Drive → Phone</string>
+    <string name="restore_title">Drive → Phone</string>
+    <string name="restore_heading">Bring your files back</string>
+    <string name="restore_intro">Choose a Drive folder and a phone destination. Subfolders stay organized, and files that already match are skipped.</string>
+    <string name="restore_source_hint">Drive folder link or ID</string>
+    <string name="restore_use_pair">Use a saved sync folder</string>
+    <string name="restore_no_destination">Choose a phone destination folder</string>
+    <string name="restore_choose_destination">Choose phone folder</string>
+    <string name="restore_structure">The Drive folder’s contents go directly into your selected phone folder. Its subfolders are preserved; an extra copy of the source folder is not added.</string>
+    <string name="restore_start">Restore to phone</string>
+    <string name="restore_cancel">Cancel restore</string>
+    <string name="restore_ready">Ready to restore</string>
+    <string name="restore_initial">Choose both locations to begin. This is separate from your phone-to-Drive sync folders.</string>
+    <string name="restore_export">Export restore report</string>
+    <string name="restore_note">Matching means the same relative path, byte size and MD5 checksum. Existing files with different contents are kept and reported as conflicts. Drive files are not changed or deleted. Google Docs, shortcuts, blocked downloads and ambiguous paths are reported. Only files already on Drive can be restored; private app data and phone settings are outside this feature.</string>
+    <string name="restore_running">Restore in progress</string>
+    <string name="restore_waiting">Waiting for a network connection…</string>
+    <string name="restore_finished">Restore finished — review results</string>
+    <string name="restore_incomplete">Restore incomplete</string>
+    <string name="restore_interrupted">Restore was cancelled or interrupted. Completed files stay. Start again with the same locations to resume tracked partials and skip matching files.</string>
+    <string name="restore_source_required">Enter a valid Drive folder link or ID</string>
+    <string name="restore_confirm_title">Confirm Drive → Phone</string>
+    <string name="restore_confirm">Drive folder: %1$s\nPhone destination: %2$s\n\nExisting files that match by path, size and checksum will be skipped. Different files with the same name will be kept and listed as conflicts. Downloads are verified before final save.\n\nKeep the phone charged and connected. Avoid editing destination files or running uploads during restore.</string>
 </resources>

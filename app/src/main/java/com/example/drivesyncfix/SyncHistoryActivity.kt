@@ -1,6 +1,7 @@
 package com.example.drivesyncfix
 
 import android.os.Bundle
+import kotlinx.coroutines.*
 import android.view.View
 import android.widget.Button
 import android.widget.TextView
@@ -33,20 +34,13 @@ class SyncHistoryActivity : AppCompatActivity() {
 
         btnRetry = findViewById(R.id.btnRetryFailedHistory)
         btnRetry.setOnClickListener {
-            val request = OneTimeWorkRequestBuilder<SyncWorker>()
-                .setInputData(workDataOf(SyncWorker.KEY_RETRY_FAILED_ONLY to true))
-                .setConstraints(
-                    Constraints.Builder()
-                        .setRequiredNetworkType(NetworkType.CONNECTED)
-                        .build()
-                )
-                .build()
-            WorkManager.getInstance(this).enqueueUniqueWork(
-                SyncWorker.WORK_NAME_MANUAL_SYNC,
-                ExistingWorkPolicy.REPLACE,
-                request
-            )
-            Toast.makeText(this, "Retrying failed uploads…", Toast.LENGTH_SHORT).show()
+            val app = applicationContext
+            CoroutineScope(SupervisorJob() + Dispatchers.Main).launch {
+                try {
+                    val added = SyncScheduler(app).enqueue("manual", retryFailed = true)
+                    Toast.makeText(app, if (added) "Retry queued" else "A sync is already queued or running", Toast.LENGTH_SHORT).show()
+                } catch (e: Exception) { if (e is CancellationException) throw e; Toast.makeText(app, SyncPolicy.message(e), Toast.LENGTH_LONG).show() }
+            }
             finish()
         }
 

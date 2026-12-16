@@ -19,6 +19,19 @@ Built to solve the #1 problem with lightweight sync apps: **large files (>20 MB)
 
 ## ✨ Key Features
 
+### ⏱️ Reliable Sync Controls (v1.6.0)
+- **Cancel the current sync:** the in-app button and notification action stop the shared manual/scheduled upload job and disconnect its active requests. Cancelling a run keeps future periodic runs enabled. Switching the periodic schedule **off** also cancels its automatic upload, while a separately started manual upload is left running.
+- **One upload queue:** manual sync, Retry Failed and periodic triggers share a unique queue, preventing overlapping upload runs. Existing periodic settings are migrated automatically when the app opens; a saved enabled schedule is reconciled with WorkManager.
+- **Real status:** see the last attempt, result/retry reason, last successful sync and next eligible periodic run. The app explains waiting for internet/unmetered connections and links to Android’s app background settings. Android battery policies can still delay periodic work; the displayed interval is not an exact alarm.
+- **Safer retries:** transient failures use bounded backoff, permanent permission errors and cancellations do not restart uploads, changed files are updated in place, and create retries reuse a pre-generated Drive ID to prevent copies after a lost server acknowledgement. Incomplete Drive listings fail visibly rather than appearing empty. Existing name/size checks and separate checksum verification remain available.
+- **Clear verification exclusions:** the CSV now records excluded-file sizes and specific reasons, and distinguishes disappearing/unreadable entries from empty files without changing upload exclusion rules.
+
+### ☁️ → 📱 Drive to Phone (v1.6.0)
+- Open the separate **Drive → Phone** section, paste a Drive folder link/ID (or choose a saved sync source), and select a phone destination. The selected Drive folder’s **contents** are restored directly into that destination with subfolders preserved, including empty folders.
+- **Avoid repeat downloads:** files already at the intended relative path are compared by exact size and MD5 and skipped when they match. Different files with the same name are kept and reported as conflicts. Identical duplicate Drive entries are restored once; different duplicate entries or ambiguous folders are reported for review. Identical content at another path does not replace the intended folder structure.
+- **Verified and resumable:** downloads use tracked temporary files, retry interrupted transfers with byte ranges, and check size and MD5 before final save. Start again with the same source, account and destination to resume partials and skip completed matching files. Low space, lost access and incomplete listings cannot produce an all-files-restored claim. Review or export the restore CSV for skipped, conflicting, unsupported or failed items.
+- Choose phone/SD-card storage with Android’s folder picker. On Android 11+ with all-files access already granted, the built-in browser can also select internal-storage root or create a destination folder. Google Docs/Sheets/Slides and shortcuts are reported as unsupported; this restores original uploaded files, not phone settings or private app data. Drive files are never modified by restore.
+
 ### 🛡️ Verify Backup (v1.4.0)
 - Open **Status → Verify Backup → Start verification** after uploads finish. The app independently checks your configured folders against Drive by **relative path, exact byte size and MD5 content checksum**. It does not trust upload history, download the backup, or modify phone/Drive files.
 - See matched files and problems, then **export the detailed CSV report** for missing, different, unreadable, changed or ambiguous files, exclusions, Drive-only files, and direct-child file counts/byte totals for each folder. Duplicate Drive names and incomplete listings cannot produce a successful full check.
@@ -27,16 +40,16 @@ Built to solve the #1 problem with lightweight sync apps: **large files (>20 MB)
 - **Announcements:** v1.4.0 and later check the public [`announcements.json`](announcements.json) on opening and show each enabled notice once per ID, within its version-code range. Maintainers can change the ID, title, message and optional GitHub release URL for future notices. Offline or invalid notices do not block the app. Older installed versions must first be updated manually; no remote APK installation occurs.
 
 ### 🚀 Resilient Upload Engine
-- **Resumable chunked uploads**: Uploads in 8 MB chunks; if interrupted, resumes from the last byte without restarting from scratch.
+- **Resumable chunked uploads**: Uploads in 8 MB chunks; resumable sessions recover transient transfer interruptions while the worker is alive. A restarted job checks Drive again and may restart an incomplete file.
 - **Direct upload optimization**: Files under 5 MB use direct multipart upload for maximum speed.
 - **No file size limit**: Handles multi-GB video archives, large ZIP files, and camera dumps.
-- **Exponential backoff**: Automatically retries (1s → 2s → 4s → 8s → 16s, up to 60s) on HTTP 403 (Rate Limits), HTTP 429 (Too Many Requests), and 5xx server errors.
+- **Exponential backoff**: Uses bounded request/file retries and WorkManager backoff for rate limits, network errors and 5xx server errors. Permanent access errors require attention.
 - **Automatic OAuth token refresh**: Smoothly refreshes expired access tokens on HTTP 401 Unauthorized mid-transfer.
 
 ### ⚡ 4-Thread Simultaneous Engine
 - **4 concurrent upload workers**: Multiple files upload simultaneously over high-speed networks.
 - **Real-time slot dashboard**: Live visual indicators for Slot 0..3 with active file name, byte transfers, and progress bars.
-- **Background execution safety**: Optimized for Android 12, 13, and 14 (`targetSdk 34`), preventing `ForegroundServiceStartNotAllowedException` crashes.
+- **Background execution safety**: Optimized for Android 12, 13, and 14 (`targetSdk 34`), with visible status and bounded retries when Android blocks foreground execution.
 - **Completion notifications**: Live status updates and background finish summaries in your notification tray.
 
 ### 🧠 Smart Deduplication & Data Consistency
@@ -67,7 +80,7 @@ Sync Drive is ready to use out-of-the-box on any Android device (Android 8.0+ / 
 ### 1. Download & Install
 Download the latest APK directly onto your Android device:
 
-👉 **[Download SyncDrive v1.4.0 APK](https://github.com/adityakumar027/Sync-Drive/releases/download/v1.4.0/SyncDrive-v1.4.apk)**
+👉 **[Download SyncDrive v1.6.0 APK](https://github.com/adityakumar027/Sync-Drive/releases/download/v1.6.0/SyncDrive-v1.6.apk)**
 
 *(Or download `SyncDrive.apk` from the [Latest GitHub Release](https://github.com/adityakumar027/Sync-Drive/releases/latest)).*
 
@@ -110,7 +123,7 @@ Sync Drive is architected around Android Jetpack components and Google's officia
                                  │ Observes LiveData & Triggers Work
 ┌────────────────────────────────▼────────────────────────────────┐
 │                   WORKMANAGER ORCHESTRATION                     │
-│   Manual Sync ("manual_sync")  •  Periodic Sync ("daily_sync")  │
+│   Manual / scheduled uploads share "manual_sync" queue         │
 │                SyncWorker (CoroutineWorker)                     │
 └───────────┬────────────────────┬────────────────────┬───────────┘
             │                    │                    │
@@ -230,7 +243,7 @@ app/build/outputs/apk/debug/app-debug.apk
 
 - **Direct-to-Drive**: Data transfers directly from your device to your personal Google Drive account. No intermediate proxy servers or third-party databases.
 - **Zero Analytics**: No telemetry, crash reporters, or advertising trackers.
-- **Minimal Permissions**: The `MANAGE_EXTERNAL_STORAGE` permission is used strictly to read the folders you explicitly designate for backup.
+- **Minimal Permissions**: The `MANAGE_EXTERNAL_STORAGE` permission reads folders you designate for backup and writes to a destination you select for Drive-to-phone restore.
 
 ---
 

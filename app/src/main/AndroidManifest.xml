@@ -34,6 +34,8 @@
             </intent-filter>
         </activity>
 
+        <activity android:name=".DriveRestoreActivity" android:exported="false" android:parentActivityName=".MainActivity" />
+
         <activity
             android:name=".BackupVerificationActivity"
             android:exported="false"
@@ -48,6 +50,8 @@
             android:name=".SyncPairDetailActivity"
             android:exported="false"
             android:parentActivityName=".MainActivity" />
+
+        <receiver android:name=".CancelSyncReceiver" android:exported="false" />
 
         <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"
