@@ -83,7 +83,7 @@ class BackupVerificationWorker(context: Context, params: WorkerParameters) : Cor
                 for (issue in inventory.issues) {
                     counts[issue.status] = (counts[issue.status] ?: 0) + 1
                     BackupVerifier.csv(writer, "file_or_directory", issue.status, pair.localDisplayName, pair.localPath,
-                        issue.path, "", "", "", "", issue.detail)
+                        issue.path, issue.bytes, "", "", "", issue.detail)
                 }
                 writer.flush()
                 var listedFolders = 0

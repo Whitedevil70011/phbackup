@@ -120,4 +120,24 @@ class BackupVerifierTest {
         BackupVerifier.csv(writer, "=formula", "a,\"b\"\nc", 42)
         assertEquals("\"'=formula\",\"a,\"\"b\"\"\nc\",\"42\"\n", writer.toString())
     }
+    @Test fun disappearanceDuringScanIsUnreadableRatherThanAnEmptyExcludedFile() {
+        val root = temp.newFolder()
+        val photo = File(root, "photo.jpg").apply { writeText("image bytes") }
+        var checks=0
+        val inventory=BackupVerifier.inventory(root) { if (++checks==2) photo.delete() }
+        assertTrue(inventory.files.isEmpty())
+        assertEquals("unreadable",inventory.issues.single().status)
+        assertTrue(inventory.issues.single().detail.contains("disappeared"))
+    }
+    @Test fun excludedReportDistinguishesEmptyImagesFromExtensionFiltersAndRecordsSize() {
+        val root=temp.newFolder()
+        File(root,"photo.jpg").createNewFile()
+        File(root,"notes.bak").writeText("backup")
+        val issues=BackupVerifier.inventory(root).issues.associateBy { it.path }
+        assertEquals(0L,issues.getValue("photo.jpg").bytes)
+        assertTrue(issues.getValue("photo.jpg").detail.contains("0 bytes"))
+        assertEquals(6L,issues.getValue("notes.bak").bytes)
+        assertTrue(issues.getValue("notes.bak").detail.contains(".bak"))
+    }
+
 }

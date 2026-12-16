@@ -23,7 +23,7 @@
             android:layout_width="40dp"
             android:layout_height="40dp"
             android:src="@drawable/ic_tab_folders"
-            android:tint="?attr/colorPrimary"
+            app:tint="?attr/colorPrimary"
             android:contentDescription="Sync folder"
             android:layout_marginEnd="14dp" />
 
@@ -62,7 +62,7 @@
             android:layout_width="40dp"
             android:layout_height="40dp"
             android:src="@android:drawable/ic_menu_delete"
-            android:tint="#C62828"
+            app:tint="#C62828"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="Remove sync folder" />
 

@@ -74,18 +74,20 @@ class FileScanner(
     )
 
     /** Scans everything under [root] (the local folder the user picked for this sync pair). */
-    fun scan(root: File): List<ScannedFile> {
+    fun scan(root: File, checkpoint: () -> Unit = {}): List<ScannedFile> {
         val results = mutableListOf<ScannedFile>()
-        walk(root, root, results)
+        walk(root, root, results, checkpoint)
         return results
     }
 
-    private fun walk(root: File, dir: File, out: MutableList<ScannedFile>) {
-        val entries = dir.listFiles() ?: return
+    private fun walk(root: File, dir: File, out: MutableList<ScannedFile>, checkpoint: () -> Unit) {
+        checkpoint()
+        val entries = dir.listFiles() ?: throw java.io.IOException("Cannot read source folder: ${dir.path}")
         for (entry in entries) {
+            checkpoint()
             if (entry.isDirectory) {
                 if (!isDirExcluded(entry)) {
-                    walk(root, entry, out)
+                    walk(root, entry, out, checkpoint)
                 }
             } else if (entry.isFile && entry.length() > 0) {
                 if (!isFileExcluded(entry)) {
@@ -113,19 +115,11 @@ class FileScanner(
     }
 
     /** Check if a file should be skipped */
-    internal fun isFileExcluded(file: File): Boolean {
-        val name = file.name
-        val ext = file.extension.lowercase()
-
-        // Skip hidden files
-        if (name.startsWith(".")) return true
-
-        // Skip excluded extensions
-        if (ext in excludedExtensions) return true
-
-        // Skip thumbnail database files
-        if (name.startsWith("thumbdata") || name == ".thumbdata") return true
-
-        return false
+    internal fun isFileExcluded(file: File): Boolean = exclusionReason(file) != null
+    internal fun exclusionReason(file: File): String? = when {
+        file.name.startsWith(".") -> "Hidden filename excluded by upload rules"
+        file.extension.lowercase() in excludedExtensions -> "Extension .${file.extension.lowercase()} excluded by upload rules"
+        file.name.startsWith("thumbdata") -> "Thumbnail database excluded by upload rules"
+        else -> null
     }
 }

@@ -1,7 +1,7 @@
 # Privacy Policy for Sync Drive
 
 **Effective Date:** October 18, 2026  
-**Last Updated:** December 14, 2026
+**Last Updated:** December 16, 2026
 
 Sync Drive ("we", "our", or "the app") is an open-source Android application designed to mirror local device folders to your Google Drive account.
 
@@ -22,6 +22,7 @@ We value your privacy. This policy outlines how your information is handled when
 
 - **Direct Communication:** All file transfers and Drive API requests occur directly between your Android device and Google's official servers (`https://www.googleapis.com`).
 - **No Third-Party Servers:** We do **not** operate any intermediary servers, databases, or analytics services. Your files, access tokens, and metadata are **never** transmitted to us or any third party.
+- **Scheduled sync diagnostics:** The app stores recent sync attempt times, results, counts, cancellation markers and the last successful sync locally so scheduled activity and failures can be shown in the app. These diagnostics are not uploaded to the developer.
 - **Local Storage:** The app stores sync configurations and upload history in a private SQLite database. Restore destination grants, tracked partial-download identifiers, and recent verification/restore CSV reports are stored locally. Partial downloads remain in the chosen phone destination so interrupted restores can resume; clearing app data removes their tracking, not those destination files.
 - **Announcements:** The app requests a public announcement file from GitHub. Google tokens, backup filenames and file contents are not sent with that request; GitHub receives ordinary network request information such as the IP address.
 

@@ -38,6 +38,19 @@ class MainActivity : AppCompatActivity() {
     private var allHistoryLogs = listOf<SyncLog>()
     private val db by lazy { SyncDatabase.getInstance(this) }
     private var isSyncing = false
+    private var scheduleMutation = false
+    private var refreshingScheduleSwitch = false
+    private val scheduler by lazy { SyncScheduler(this) }
+    private val runStore by lazy { SyncRunStore(this) }
+    private val syncPrefsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        runOnUiThread { refreshScheduleDetails() }
+    }
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private fun requestSyncNotifications() {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     private val announcementScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var announcementChecked = false
 
@@ -110,6 +123,11 @@ class MainActivity : AppCompatActivity() {
         binding.btnScheduleDaily.setOnClickListener { scheduleDailySync() }
         binding.btnThemeToggle.setOnClickListener { showThemeSelectionDialog() }
         setupPeriodicSyncUi()
+        runStore.prefs.registerOnSharedPreferenceChangeListener(syncPrefsListener)
+        scheduler.prefs.registerOnSharedPreferenceChangeListener(syncPrefsListener)
+        binding.btnBackgroundSettings.setOnClickListener {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+        }
 
         binding.btnViewHistory.setOnClickListener {
             switchTab(2)
@@ -148,6 +166,7 @@ class MainActivity : AppCompatActivity() {
         refreshPairsList()
         updateRetryFailedButton()
         checkAnnouncement()
+        refreshScheduleDetails()
         if (binding.layoutTabHistory.visibility == View.VISIBLE) {
             loadHistoryTabLogs()
         }
@@ -184,6 +203,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        runStore.prefs.unregisterOnSharedPreferenceChangeListener(syncPrefsListener)
+        scheduler.prefs.unregisterOnSharedPreferenceChangeListener(syncPrefsListener)
         announcementScope.cancel()
         super.onDestroy()
     }
@@ -260,10 +281,10 @@ class MainActivity : AppCompatActivity() {
         if (binding.layoutTabStatus.visibility == View.VISIBLE) {
             binding.tvHeaderSubtitle.text = account?.email ?: "Google Drive Cloud Sync"
         }
-        binding.btnSyncNow.isEnabled = account != null
+        binding.btnSyncNow.isEnabled = isSyncing || account != null
         binding.btnScheduleDaily.isEnabled = account != null
-        binding.switchScheduleSync.isEnabled = account != null
-        binding.btnHeaderSync.isEnabled = account != null
+        binding.switchScheduleSync.isEnabled = !scheduleMutation && (account != null || scheduler.enabled)
+        binding.btnHeaderSync.isEnabled = !isSyncing && account != null
 
         // Show/hide storage permission card
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -283,21 +304,32 @@ class MainActivity : AppCompatActivity() {
         WorkManager.getInstance(this)
             .getWorkInfosForUniqueWorkLiveData(SyncWorker.WORK_NAME_MANUAL_SYNC)
             .observe(this, Observer { workInfos ->
-                val workInfo = workInfos?.firstOrNull() ?: return@Observer
+                val workInfo = workInfos?.firstOrNull { !it.state.isFinished } ?: workInfos?.maxByOrNull { item ->
+                    item.tags.firstOrNull { it.startsWith(SyncScheduler.REQUEST_TAG) }?.removePrefix(SyncScheduler.REQUEST_TAG)?.toLongOrNull()
+                        ?: if (item.id.toString() == runStore.prefs.getString("id", null)) runStore.prefs.getLong("started", 0) else 0L
+                } ?: return@Observer
                 handleWorkInfo(workInfo)
+                refreshScheduleDetails()
             })
 
-        WorkManager.getInstance(this)
-            .getWorkInfosForUniqueWorkLiveData("daily_sync")
-            .observe(this, Observer { workInfos ->
-                val workInfo = workInfos?.firstOrNull() ?: return@Observer
-                if (workInfo.state == WorkInfo.State.RUNNING) {
-                    handleWorkInfo(workInfo)
-                }
-            })
+        WorkManager.getInstance(this).getWorkInfosForUniqueWorkLiveData(SyncScheduler.PERIODIC)
+            .observe(this) { refreshScheduleDetails() }
+    }
+
+    private fun networkWait(unmetered: Boolean): String? {
+        val connectivity = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        val capabilities = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
+        return when {
+            capabilities == null || !capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) -> "Waiting for an internet connection"
+            unmetered && connectivity.isActiveNetworkMetered -> "Waiting for an unmetered connection; this network is marked metered"
+            else -> null
+        }
     }
 
     private fun handleWorkInfo(workInfo: WorkInfo) {
+        isSyncing = !workInfo.state.isFinished
+        binding.btnSyncNow.isEnabled = isSyncing || AuthManager.getLastSignedInAccount(this) != null
+        binding.btnHeaderSync.isEnabled = !isSyncing && AuthManager.getLastSignedInAccount(this) != null
         when (workInfo.state) {
             WorkInfo.State.RUNNING -> {
                 isSyncing = true
@@ -378,6 +410,18 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+            WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED -> {
+                isSyncing = true
+                binding.btnSyncNow.text = "Cancel Sync"
+                binding.cardSyncStatus.visibility = View.VISIBLE
+                binding.progressSpinner.visibility = View.GONE
+                binding.progressBarSync.visibility = View.GONE
+                binding.layoutActiveTransfers.visibility = View.GONE
+                binding.tvSyncStatusLabel.text = if (workInfo.runAttemptCount > 0) "Waiting to retry sync" else "Sync queued"
+                binding.tvSyncProgress.visibility = View.VISIBLE
+                binding.tvSyncProgress.text = networkWait(workInfo.constraints.requiredNetworkType == NetworkType.UNMETERED) ?: if (runStore.prefs.getString("id", null) == workInfo.id.toString())
+                    runStore.prefs.getString("message", "Waiting for network or Android") else "Waiting for network or Android to start the upload"
+            }
             WorkInfo.State.SUCCEEDED -> {
                 isSyncing = false
                 binding.btnSyncNow.text = getString(R.string.sync_now)
@@ -435,6 +479,8 @@ class MainActivity : AppCompatActivity() {
                 isSyncing = false
                 binding.btnSyncNow.text = getString(R.string.sync_now)
                 binding.tvSyncStatusLabel.text = "Sync cancelled"
+                binding.tvSyncProgress.visibility = View.VISIBLE
+                binding.tvSyncProgress.text = if (scheduler.enabled) "Future scheduled runs remain enabled" else "No more files will be queued by this run"
                 binding.progressSpinner.visibility = View.GONE
                 binding.progressBarSync.visibility = View.GONE
                 binding.layoutActiveTransfers.visibility = View.GONE
@@ -467,24 +513,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val request = OneTimeWorkRequestBuilder<SyncWorker>()
-            .setInputData(workDataOf(SyncWorker.KEY_RETRY_FAILED_ONLY to true))
-            .setConstraints(
-                Constraints.Builder()
-                    .setRequiredNetworkType(NetworkType.CONNECTED)
-                    .build()
-            )
-            .build()
-        WorkManager.getInstance(this).enqueueUniqueWork(
-            SyncWorker.WORK_NAME_MANUAL_SYNC,
-            ExistingWorkPolicy.REPLACE,
-            request
-        )
-
-        binding.cardSyncStatus.visibility = View.VISIBLE
-        binding.tvSyncStatusLabel.text = "Retrying failed files…"
-        binding.btnRetryFailed.visibility = View.GONE
-        binding.progressSpinner.visibility = View.VISIBLE
+        requestSyncNotifications()
+        announcementScope.launch {
+            try {
+                val added = scheduler.enqueue("manual", retryFailed = true)
+                Toast.makeText(this@MainActivity, if (added) "Retry queued" else "A sync is already queued or running", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) { if (e is CancellationException) throw e; Toast.makeText(this@MainActivity, SyncPolicy.message(e), Toast.LENGTH_LONG).show() }
+        }
     }
 
     private fun updateSlot(
@@ -882,43 +917,30 @@ class MainActivity : AppCompatActivity() {
     // ═══════ Sync triggers ═══════
 
     private fun triggerSyncNow() {
-        Thread {
-            val pairs = db.syncPairDao().getAll()
-            runOnUiThread {
-                if (pairs.isEmpty()) {
-                    Toast.makeText(this, "Add a sync folder first!", Toast.LENGTH_SHORT).show()
-                    return@runOnUiThread
-                }
-
-                val request = OneTimeWorkRequestBuilder<SyncWorker>()
-                    .setConstraints(
-                        Constraints.Builder()
-                            .setRequiredNetworkType(NetworkType.CONNECTED)
-                            .build()
-                    )
-                    .build()
-                WorkManager.getInstance(this).enqueueUniqueWork(
-                    SyncWorker.WORK_NAME_MANUAL_SYNC, ExistingWorkPolicy.REPLACE, request
-                )
-
-                binding.cardSyncStatus.visibility = View.VISIBLE
-                binding.tvSyncStatusLabel.text = "Starting sync…"
-                binding.progressSpinner.visibility = View.VISIBLE
-                binding.progressBarSync.visibility = View.GONE
-                binding.tvSyncProgress.visibility = View.GONE
-                binding.tvCurrentFile.visibility = View.GONE
-                binding.layoutSyncSummary.visibility = View.GONE
-            }
-        }.start()
+        if (AuthManager.getLastSignedInAccount(this) == null) {
+            Toast.makeText(this, "Sign in first", Toast.LENGTH_SHORT).show(); return
+        }
+        requestSyncNotifications()
+        announcementScope.launch {
+            try {
+                val pairs = withContext(Dispatchers.IO) { db.syncPairDao().getAll() }
+                if (pairs.isEmpty()) { Toast.makeText(this@MainActivity, "Add a sync folder first", Toast.LENGTH_SHORT).show(); return@launch }
+                val added = scheduler.enqueue()
+                if (!added) Toast.makeText(this@MainActivity, "A sync is already queued or running", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) { if (e is CancellationException) throw e; Toast.makeText(this@MainActivity, SyncPolicy.message(e), Toast.LENGTH_LONG).show() }
+        }
     }
-
     private fun cancelSync() {
-        WorkManager.getInstance(this).cancelUniqueWork(SyncWorker.WORK_NAME_MANUAL_SYNC)
-        Toast.makeText(this, "Sync cancelled", Toast.LENGTH_SHORT).show()
+        binding.btnSyncNow.isEnabled = false
+        announcementScope.launch {
+            try { scheduler.cancelActive(); Toast.makeText(this@MainActivity, "Current sync cancelled; future schedule preserved", Toast.LENGTH_SHORT).show() }
+            catch (e: Exception) { if (e is CancellationException) throw e; Toast.makeText(this@MainActivity, SyncPolicy.message(e), Toast.LENGTH_LONG).show() }
+            finally { binding.btnSyncNow.isEnabled = isSyncing || AuthManager.getLastSignedInAccount(this@MainActivity) != null; refreshScheduleDetails() }
+        }
     }
 
     companion object {
-        const val WORK_NAME_PERIODIC_SYNC = "daily_sync"
+        const val WORK_NAME_PERIODIC_SYNC = SyncScheduler.PERIODIC
         private const val PREFS_PERIODIC = "syncdrive_periodic_prefs"
         private const val KEY_PERIODIC_ENABLED = "periodic_enabled"
         private const val KEY_PERIODIC_INTERVAL = "periodic_interval_hours"
@@ -947,6 +969,7 @@ class MainActivity : AppCompatActivity() {
         updateScheduleUi(isEnabled, intervalHours, wifiOnly)
 
         binding.switchScheduleSync.setOnCheckedChangeListener { _, checked ->
+            if (refreshingScheduleSwitch) return@setOnCheckedChangeListener
             if (checked) {
                 val account = AuthManager.getLastSignedInAccount(this)
                 if (account == null) {
@@ -969,44 +992,73 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun enablePeriodicSync(intervalHours: Int, wifiOnly: Boolean) {
-        val networkType = if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED
-        val constraints = Constraints.Builder()
-            .setRequiredNetworkType(networkType)
-            .build()
-
-        val request = PeriodicWorkRequestBuilder<SyncWorker>(intervalHours.toLong(), TimeUnit.HOURS)
-            .setConstraints(constraints)
-            .build()
-
-        WorkManager.getInstance(this).enqueueUniquePeriodicWork(
-            WORK_NAME_PERIODIC_SYNC,
-            ExistingPeriodicWorkPolicy.UPDATE,
-            request
-        )
-
-        val prefs = getSharedPreferences(PREFS_PERIODIC, Context.MODE_PRIVATE)
-        prefs.edit()
-            .putBoolean(KEY_PERIODIC_ENABLED, true)
-            .putInt(KEY_PERIODIC_INTERVAL, intervalHours)
-            .putBoolean(KEY_PERIODIC_WIFI_ONLY, wifiOnly)
-            .apply()
-
-        updateScheduleUi(true, intervalHours, wifiOnly)
-        val netStr = if (wifiOnly) "WiFi only" else "Any network"
-        Toast.makeText(this, "Periodic sync scheduled: every ${intervalHours}h ($netStr) ✓", Toast.LENGTH_SHORT).show()
+    private fun changeSchedule(action: suspend () -> Unit) {
+        if (scheduleMutation) return
+        scheduleMutation = true
+        binding.switchScheduleSync.isEnabled = false
+        binding.btnScheduleInterval.isEnabled = false
+        binding.btnScheduleNetwork.isEnabled = false
+        announcementScope.launch {
+            try { action() }
+            catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Toast.makeText(this@MainActivity, "Schedule could not be updated: ${SyncPolicy.message(e)}", Toast.LENGTH_LONG).show()
+            } finally {
+                scheduleMutation = false
+                binding.switchScheduleSync.isEnabled = AuthManager.getLastSignedInAccount(this@MainActivity) != null || scheduler.enabled
+                binding.btnScheduleInterval.isEnabled = true; binding.btnScheduleNetwork.isEnabled = true
+                refreshScheduleDetails()
+            }
+        }
     }
+    private fun enablePeriodicSync(intervalHours: Int, wifiOnly: Boolean) {
+        requestSyncNotifications()
+        changeSchedule { scheduler.configure(intervalHours, wifiOnly) }
+    }
+    private fun disablePeriodicSync() { changeSchedule { scheduler.disable() } }
 
-    private fun disablePeriodicSync() {
-        WorkManager.getInstance(this).cancelUniqueWork(WORK_NAME_PERIODIC_SYNC)
-        val prefs = getSharedPreferences(PREFS_PERIODIC, Context.MODE_PRIVATE)
-        prefs.edit().putBoolean(KEY_PERIODIC_ENABLED, false).apply()
-        updateScheduleUi(false, getPeriodicIntervalHours(), getPeriodicWifiOnly())
-        Toast.makeText(this, "Periodic background sync disabled", Toast.LENGTH_SHORT).show()
+    private fun refreshScheduleDetails() {
+        if (!::binding.isInitialized || isDestroyed) return
+        announcementScope.launch {
+            val work = withContext(Dispatchers.IO) {
+                runCatching { WorkManager.getInstance(this@MainActivity).getWorkInfosForUniqueWork(SyncScheduler.PERIODIC).get().firstOrNull { !it.state.isFinished } }.getOrNull()
+            }
+            if (isDestroyed) return@launch
+            val desired = scheduler.enabled
+            updateScheduleUi(desired, scheduler.hours, scheduler.unmetered)
+            if (!scheduleMutation && binding.switchScheduleSync.isChecked != desired) {
+                refreshingScheduleSwitch = true
+                try { binding.switchScheduleSync.isChecked = desired } finally { refreshingScheduleSwitch = false }
+            }
+            val error = scheduler.prefs.getString("schedule_error", null)
+            binding.tvScheduleStatus.text = when {
+                !desired -> "Schedule off"
+                error != null -> "Schedule needs attention"
+                work == null -> "Restoring schedule…"
+                work.state == WorkInfo.State.RUNNING -> "Schedule trigger running"
+                else -> "Scheduled • every ${scheduler.hours}h (${if (scheduler.unmetered) "unmetered" else "any network"})"
+            }
+            fun time(value: Long) = if (value <= 0 || value == Long.MAX_VALUE) "Not recorded" else java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT).format(java.util.Date(value))
+            val status = runStore.prefs
+            val attempt = status.getLong("started", 0)
+            val next = work?.nextScheduleTimeMillis ?: 0
+            val battery = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            val restricted = Build.VERSION.SDK_INT >= 28 && (getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).isBackgroundRestricted
+            binding.tvScheduleDetails.text = buildString {
+                append("Last attempt: ${time(attempt)}")
+                if (attempt > 0) append("\n${status.getString("state", "")}: ${status.getString("message", "")}")
+                append("\nLast successful sync: ${time(status.getLong("last_success", 0))}")
+                if (desired) networkWait(scheduler.unmetered)?.let { append("\n$it") }
+                if (desired) append("\nNext eligible run: ${time(next)}. Android may delay it.")
+                if (restricted) append("\nBackground activity is restricted. Open App background settings.")
+                else if (!battery.isIgnoringBatteryOptimizations(packageName)) append("\nBattery optimization is enabled; background runs may be delayed.")
+                if (error != null) append("\n$error")
+            }
+        }
     }
 
     private fun updateScheduleUi(enabled: Boolean, intervalHours: Int, wifiOnly: Boolean) {
-        val netDesc = if (wifiOnly) "WiFi only" else "Any network"
+        val netDesc = if (wifiOnly) "Unmetered" else "Any network"
         val intervalDesc = when (intervalHours) {
             1 -> "Every 1h"
             3 -> "Every 3h"
@@ -1023,7 +1075,7 @@ class MainActivity : AppCompatActivity() {
             binding.layoutScheduleOptions.visibility = View.GONE
         }
         binding.btnScheduleInterval.text = intervalDesc
-        binding.btnScheduleNetwork.text = if (wifiOnly) "WiFi Only" else "Any Network"
+        binding.btnScheduleNetwork.text = if (wifiOnly) "Unmetered" else "Any Network"
     }
 
     private fun showIntervalPicker() {
@@ -1050,7 +1102,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showNetworkPicker() {
-        val options = arrayOf("Any Network (WiFi or Mobile Data)", "WiFi Only")
+        val options = arrayOf("Any network (Wi-Fi or mobile data)", "Unmetered network (usually Wi-Fi)")
         val currentWifiOnly = getPeriodicWifiOnly()
         val currentIndex = if (currentWifiOnly) 1 else 0
 
