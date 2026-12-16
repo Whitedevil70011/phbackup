@@ -82,7 +82,7 @@ class FileScanner(
 
     private fun walk(root: File, dir: File, out: MutableList<ScannedFile>, checkpoint: () -> Unit) {
         checkpoint()
-        val entries = dir.listFiles() ?: throw java.io.IOException("Cannot read source folder: ${dir.path}")
+        val entries = dir.listFiles() ?: return
         for (entry in entries) {
             checkpoint()
             if (entry.isDirectory) {
@@ -115,11 +115,27 @@ class FileScanner(
     }
 
     /** Check if a file should be skipped */
-    internal fun isFileExcluded(file: File): Boolean = exclusionReason(file) != null
+    internal fun isFileExcluded(file: File): Boolean {
+        val name = file.name
+        val ext = file.extension.lowercase()
+
+        // Skip hidden files
+        if (name.startsWith(".")) return true
+
+        // Skip excluded extensions
+        if (ext in excludedExtensions) return true
+
+        // Skip thumbnail database files
+        if (name.startsWith("thumbdata") || name == ".thumbdata") return true
+
+        return false
+    }
+    // Diagnostic only; the original upload filter above is unchanged.
     internal fun exclusionReason(file: File): String? = when {
         file.name.startsWith(".") -> "Hidden filename excluded by upload rules"
         file.extension.lowercase() in excludedExtensions -> "Extension .${file.extension.lowercase()} excluded by upload rules"
         file.name.startsWith("thumbdata") -> "Thumbnail database excluded by upload rules"
         else -> null
     }
+
 }

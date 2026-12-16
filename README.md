@@ -11,7 +11,7 @@
 
 </div>
 
-A robust, private Android application that **mirrors your device folders to Google Drive** with exact folder structures preserved. Features **resumable chunked uploads**, **4 simultaneous upload workers**, **in-place file updates for zero duplicates**, **smart file filtering**, **Light/Dark modes**, and **customizable background scheduling**.
+A robust, private Android application that **mirrors your device folders to Google Drive** with folder structures preserved. Features **resumable chunked uploads**, **4 simultaneous upload workers**, **filename/size matching**, **smart file filtering**, **Light/Dark modes**, and **customizable background scheduling**.
 
 Built to solve the #1 problem with lightweight sync apps: **large files (>20 MB) silently failing** due to single-POST timeouts, OS process kills, or Google Drive API rate limits.
 
@@ -23,7 +23,8 @@ Built to solve the #1 problem with lightweight sync apps: **large files (>20 MB)
 - **Cancel the current sync:** the in-app button and notification action stop the shared manual/scheduled upload job and disconnect its active requests. Cancelling a run keeps future periodic runs enabled. Switching the periodic schedule **off** also cancels its automatic upload, while a separately started manual upload is left running.
 - **One upload queue:** manual sync, Retry Failed and periodic triggers share a unique queue, preventing overlapping upload runs. Existing periodic settings are migrated automatically when the app opens; a saved enabled schedule is reconciled with WorkManager.
 - **Real status:** see the last attempt, result/retry reason, last successful sync and next eligible periodic run. The app explains waiting for internet/unmetered connections and links to Android’s app background settings. Android battery policies can still delay periodic work; the displayed interval is not an exact alarm.
-- **Safer retries:** transient failures use bounded backoff, permanent permission errors and cancellations do not restart uploads, changed files are updated in place, and create retries reuse a pre-generated Drive ID to prevent copies after a lost server acknowledgement. Incomplete Drive listings fail visibly rather than appearing empty. Existing name/size checks and separate checksum verification remain available.
+- **Upload compatibility (v1.6.1):** restore v1.4 filename/size matching, upload creation and retry behaviour. Keep scheduling and cancellation support. Remove the v1.6 modification-time upload trigger, reserved-ID creation and in-place update path.
+- **Automatic duplicate-folder handling:** same-named Drive folders under the configured destination are handled without a picker. A remembered folder ID is reused; otherwise prior sync records take priority, with a deterministic ID fallback. Filename/size matching checks all equivalent folders, including nested duplicates, before queuing uploads into the selected destination. Existing files and folders are not moved, merged or deleted. Failed/incomplete duplicate-folder searches stop before uploads instead of assuming missing files. This retains the original name/size comparison, not content verification.
 - **Clear verification exclusions:** the CSV now records excluded-file sizes and specific reasons, and distinguishes disappearing/unreadable entries from empty files without changing upload exclusion rules.
 
 ### ☁️ → 📱 Drive to Phone (v1.6.0)
@@ -53,7 +54,7 @@ Built to solve the #1 problem with lightweight sync apps: **large files (>20 MB)
 - **Completion notifications**: Live status updates and background finish summaries in your notification tray.
 
 ### 🧠 Smart Deduplication & Data Consistency
-- **In-place file updates**: If a file already exists on Drive, Sync Drive updates it in-place rather than generating duplicate copies.
+- **Original upload behaviour**: matching names and sizes are skipped; files needing upload use the v1.4 create path. Changed files can coexist with an older Drive copy. This release does not automatically deduplicate or merge existing content.
 - **Batch folder verification**: Fetches folder contents from Drive in bulk and caches them in memory for $O(1)$ lookups.
 - **Fast re-sync**: Synced files are recorded in SQLite, allowing subsequent re-scans of tens of thousands of files to complete in seconds.
 
@@ -80,7 +81,7 @@ Sync Drive is ready to use out-of-the-box on any Android device (Android 8.0+ / 
 ### 1. Download & Install
 Download the latest APK directly onto your Android device:
 
-👉 **[Download SyncDrive v1.6.0 APK](https://github.com/adityakumar027/Sync-Drive/releases/download/v1.6.0/SyncDrive-v1.6.apk)**
+👉 **[Download SyncDrive v1.6.0 APK](https://github.com/adityakumar027/Sync-Drive/releases/download/v1.6.1/SyncDrive-v1.6.1.apk)**
 
 *(Or download `SyncDrive.apk` from the [Latest GitHub Release](https://github.com/adityakumar027/Sync-Drive/releases/latest)).*
 
@@ -157,7 +158,7 @@ Sync Drive is architected around Android Jetpack components and Google's officia
 1. **Phase 1: Local Scan**: `FileScanner` traverses your selected local folders. User photos, audios, videos, and documents are queued, while thumbnail caches and temporary files are filtered out.
 2. **Phase 2: Remote Batch Verification**: `DriveFolderResolver` queries Google Drive in batch pages (up to 1,000 files/page). Each local file is compared against the Drive listing and the local `synced_files` database:
    - **Exact Match** (Same size & timestamp): **Skipped** (0 bytes transferred).
-   - **File Exists with Changes**: Queued for **in-place update** (`existingDriveId`).
+   - **File Exists with Changes**: Queued for upload using the original v1.4 create behaviour.
    - **New File**: Queued for **new upload**.
 3. **Phase 3: 4-Worker Parallel Upload**: Tasks are fed into an asynchronous channel. 4 coroutines upload concurrently, streaming byte progress to Slots 0–3.
 4. **Phase 4: SQLite Commit**: Once Google Drive confirms the upload with an HTTP 200 and issues a committed file ID, the record is immediately committed to SQLite.
