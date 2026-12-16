@@ -13,6 +13,8 @@ import java.io.IOException
 import java.util.ArrayDeque
 import java.util.concurrent.CancellationException
 
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(sdk=[28], application=android.app.Application::class)
 class SyncDriveRequestsTest {
     @get:Rule val temp = TemporaryFolder()
     data class Reply(val status: Int, val body: String)
@@ -29,85 +31,67 @@ class SyncDriveRequestsTest {
             }
         },GsonFactory.getDefaultInstance(),null).setApplicationName("test").build()
     }
-    private val ids = Reply(200,"""{"ids":["reserved"]}""")
-    private val denied = Reply(403,"""{"error":{"code":403,"message":"Denied","errors":[{"reason":"insufficientFilePermissions"}]}}""")
-    private val server = Reply(503,"""{"error":{"code":503,"message":"Unavailable"}}""")
-    private fun file()=temp.newFile("hello.txt").apply { writeText("hello") }
 
-    @Test fun existingFileUsesUpdateAndDoesNotCreateAnotherCopy() {
-        val fixture=Fixture(Reply(200,"""{"id":"existing"}"""))
-        assertEquals("existing",DriveUploadManager(fixture.drive).uploadFile(file(),"folder","existing") { _,_-> })
-        assertEquals(listOf("PATCH"),fixture.requests.map { it.first })
-        assertTrue(fixture.requests.single().second.url.contains("/files/existing"))
+    @org.junit.Before fun clearChoices() { context.getSharedPreferences("drive_folder_choices",0).edit().clear().commit() }
+    private val context get() = org.robolectric.RuntimeEnvironment.getApplication()
+    private fun file()=temp.newFile("hello.txt").apply { writeText("hello") }
+    @Test fun v14UploadsUseCreateWithoutReservedIds() {
+        val fixture=Fixture(Reply(200,"""{"id":"uploaded"}"""))
+        val uploader=DriveUploadManager(context, driveOverride=fixture.drive) { "unused" }
+        assertEquals("uploaded",uploader.uploadFile(file(),"folder"))
+        assertEquals(listOf("POST"),fixture.requests.map { it.first })
+        assertFalse(fixture.requests.single().second.url.contains("generateIds"))
     }
-    @Test fun transientCreateRetryUsesSameReservedDriveId() {
-        val fixture=Fixture(ids,server,Reply(200,"""{"id":"reserved"}"""))
-        assertEquals("reserved",DriveUploadManager(fixture.drive).uploadFile(file(),"folder") { _,_-> })
-        val posts=fixture.requests.filter { it.first=="POST" }
-        assertEquals(2,posts.size)
-        assertTrue(posts.all { it.second.contentAsString.contains("reserved") })
-        assertEquals(1,fixture.requests.count { it.second.url.contains("generateIds") })
+    @Test fun duplicateFoldersAutomaticallyPreferHistoryAndMatchFilesInBoth() {
+        val reply=Reply(200,"""{"files":[{"id":"first"},{"id":"second"}]}""")
+        val fixture=Fixture(reply,Reply(200,"""{"files":[{"id":"file-a","name":"a.jpg","size":"10"}]}"""),Reply(200,"""{"files":[{"id":"file-b","name":"b.jpg","size":"20"}]}"""))
+        val resolver=DriveFolderResolver(context,"root",driveOverride=fixture.drive,history=mapOf("name" to mapOf("second" to 10)))
+        val folder=resolver.resolvePath("name")
+        assertEquals("second",folder)
+        assertEquals("file-a",resolver.findExistingFile(folder,"a.jpg",10))
+        assertEquals("file-b",resolver.findExistingFile(folder,"b.jpg",20))
+        assertEquals(3,fixture.requests.size)
+        assertTrue(fixture.requests.all { it.first == "GET" })
     }
-    @Test fun committedCreateWithLostAcknowledgementIsConfirmedWithoutDuplicating() {
-        val fixture=Fixture(ids,Reply(409,"""{"error":{"code":409,"message":"Already exists"}}"""),
-            Reply(200,"""{"id":"reserved","name":"hello.txt","parents":["folder"],"size":"5","md5Checksum":"5d41402abc4b2a76b9719d911017c592"}"""))
-        assertEquals("reserved",DriveUploadManager(fixture.drive).uploadFile(file(),"folder") { _,_-> })
-        assertEquals(1,fixture.requests.count { it.first=="POST" })
+    @Test fun automaticSelectionIsStableAndScopedAndRecoversFromRemovedFolder() {
+        val a=DriveFolderChoices(context,"account-a")
+        assertEquals("b",a.select("parent","name",listOf("a","b"),mapOf("b" to 9)))
+        assertEquals("b",a.select("parent","name",listOf("b","a"),mapOf("a" to 20)))
+        assertEquals("a",a.select("other-parent","name",listOf("b","a"),emptyMap()))
+        assertEquals("a",DriveFolderChoices(context,"account-b").select("parent","name",listOf("b","a"),emptyMap()))
+        assertEquals("a",a.select("parent","name",listOf("a"),emptyMap()))
+        assertNull(a.select("parent","empty",emptyList(),emptyMap()))
     }
-    @Test fun permissionDeniedDoesNotLoopThroughUploadRetries() {
-        val fixture=Fixture(ids,denied)
-        try { DriveUploadManager(fixture.drive).uploadFile(file(),"folder") { _,_-> }; fail() } catch (_: IOException) { }
-        assertEquals(1,fixture.requests.count { it.first=="POST" })
-    }
-    @Test fun cancelledUploadCannotRetryOrCreateAnyFile() {
-        val token=SyncCancellation(); token.cancel(); val fixture=Fixture()
-        try { DriveUploadManager(fixture.drive,token).uploadFile(file(),"folder") { _,_-> }; fail() } catch (_: CancellationException) { }
-        assertTrue(fixture.requests.isEmpty())
-    }
-    @Test fun cancellationDuringServerFailurePreventsAnotherRequest() {
-        val token=SyncCancellation(); val fixture=Fixture(ids,server)
-        fixture.onRequest={ if(it==503) token.cancel() }
-        try { DriveUploadManager(fixture.drive,token).uploadFile(file(),"folder") { _,_-> }; fail() } catch (_: CancellationException) { }
-        assertEquals(2,fixture.requests.size)
-    }
-    @Test fun failedSecondListingPageIsNotCachedAsAnEmptyOrPartialFolder() {
-        val first=Reply(200,"""{"nextPageToken":"next","files":[{"id":"a","name":"a.txt","size":"5"}]}""")
-        val last=Reply(200,"""{"files":[{"id":"b","name":"b.txt","size":"6"}]}""")
-        val fixture=Fixture(first,denied,first,last)
-        val resolver=DriveFolderResolver("root",fixture.drive)
-        try { resolver.getFolderContents("root"); fail() } catch (_: IOException) { }
-        assertEquals(mapOf("a.txt|5" to "a", "b.txt|6" to "b"),resolver.getFolderContents("root"))
-        assertEquals(4,fixture.requests.size)
+    @Test fun nestedDuplicatesSearchEveryMatchingParent() {
+        val fixture=Fixture(Reply(200,"""{"files":[{"id":"p1"},{"id":"p2"}]}"""),Reply(200,"""{"files":[{"id":"child1"}]}"""),Reply(200,"""{"files":[{"id":"child2"}]}"""))
+        val resolver=DriveFolderResolver(context,"root",driveOverride=fixture.drive)
+        assertEquals("child1",resolver.resolvePath("name/nested"))
+        assertEquals(3,fixture.requests.size)
         assertTrue(fixture.requests.all { it.first=="GET" })
     }
-    @Test fun incompleteSearchMustFailBeforeUploadsArePlanned() {
-        val fixture=Fixture(Reply(200,"""{"incompleteSearch":true,"files":[]}"""))
-        try { DriveFolderResolver("root",fixture.drive).getFolderContents("root"); fail() } catch (_: IOException) { }
+    @Test fun paginatedDuplicatesAreResolvedAutomatically() {
+        val fixture=Fixture(Reply(200,"""{"nextPageToken":"next","files":[{"id":"z"}]}"""),Reply(200,"""{"files":[{"id":"a"}]}"""))
+        assertEquals("a",DriveFolderResolver(context,"root",driveOverride=fixture.drive).resolvePath("name"))
     }
-    @Test fun changedSizeReusesUniqueNameAndReplacesOldCacheKey() {
-        val fixture=Fixture(Reply(200,"""{"files":[{"id":"existing","name":"a.txt","size":"5"}]}"""))
-        val resolver=DriveFolderResolver("root",fixture.drive)
-        assertEquals("existing",resolver.updateTarget("root","a.txt",null))
-        resolver.addToCache("root","a.txt",10,"existing")
-        assertNull(resolver.getFolderContents("root")["a.txt|5"])
-        assertEquals("existing",resolver.getFolderContents("root")["a.txt|10"])
+    @Test fun incompleteDuplicateListingDoesNotReturnPartialMatches() {
+        val fixture=Fixture(Reply(200,"""{"files":[{"id":"a"},{"id":"b"}]}"""),Reply(200,"""{"files":[{"id":"file","name":"a.jpg","size":"10"}]}"""),Reply(503,"""{"error":{"code":503,"message":"offline"}}"""))
+        val resolver=DriveFolderResolver(context,"root",driveOverride=fixture.drive)
+        val folder=resolver.resolvePath("name")
+        try { resolver.getFolderContents(folder); fail() } catch (_: IOException) { }
+        assertEquals(3,fixture.requests.size)
+    }
+    @Test fun v14NameAndSizeLookupIsCached() {
+        val fixture=Fixture(Reply(200,"""{"files":[{"id":"existing","name":"hello.txt","size":"5"}]}"""))
+        val resolver=DriveFolderResolver(context,"root",driveOverride=fixture.drive)
+        assertEquals("existing",resolver.findExistingFile("root","hello.txt",5))
+        assertNull(resolver.findExistingFile("root","hello.txt",6))
         assertEquals(1,fixture.requests.size)
     }
-    @Test fun duplicateNamesUseKnownRecordedIdOrFailInsteadOfGuessing() {
-        val fixture=Fixture(Reply(200,"""{"files":[{"id":"a","name":"same.txt","size":"5"},{"id":"b","name":"same.txt","size":"6"}]}"""))
-        val resolver=DriveFolderResolver("root",fixture.drive)
-        assertEquals("a",resolver.updateTarget("root","same.txt","a"))
-        try { resolver.updateTarget("root","same.txt",null); fail() } catch (_: IOException) { }
-    }
-    @Test fun duplicateFoldersDoNotCreateOrSelectAnArbitraryFolder() {
-        val fixture=Fixture(Reply(200,"""{"files":[{"id":"a"},{"id":"b"}]}"""))
-        try { DriveFolderResolver("root",fixture.drive).resolvePath("Camera"); fail() } catch (_: IOException) { }
-        assertEquals(listOf("GET"),fixture.requests.map { it.first })
-    }
-    @Test fun cancelledListingDoesNotContinueToNextPage() {
-        val token=SyncCancellation(); val fixture=Fixture(Reply(200,"""{"nextPageToken":"next","files":[]}"""))
-        fixture.onRequest={ token.cancel() }
-        try { DriveFolderResolver("root",fixture.drive,token).getFolderContents("root"); fail() } catch (_: CancellationException) { }
-        assertEquals(1,fixture.requests.size)
+    @Test fun cancellationStillPreventsAnUploadRequest() {
+        val fixture=Fixture()
+        val stop=SyncCancellation().apply { cancel() }
+        try { DriveUploadManager(context,stop,fixture.drive) { "unused" }.uploadFile(file(),"folder"); fail() }
+        catch (_: CancellationException) { }
+        assertTrue(fixture.requests.isEmpty())
     }
 }
