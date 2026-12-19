@@ -12,6 +12,7 @@ import java.io.File
 import kotlinx.coroutines.CancellationException
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.InputStream
 
 /**
  * Robust upload manager using the official Google Drive Java client library.
@@ -151,7 +152,99 @@ class DriveUploadManager(
         }
 
         val driveFile = request.execute()
+        verifyParent(driveFile.id, driveFolderId)
         return driveFile.id
+    }
+
+    /**
+     * Streaming upload used for SAF/content-URI selections. The caller keeps the
+     * source URI/stream open through this call; no file is copied into memory.
+     */
+    fun uploadStream(
+        name: String,
+        size: Long,
+        mimeType: String,
+        driveFolderId: String,
+        openStream: () -> InputStream,
+        skipExisting: Boolean = true,
+        progressListener: ((bytesUploaded: Long, totalBytes: Long) -> Unit)? = null
+    ): String {
+        if (skipExisting) findExistingFile(driveFolderId, name, size)?.let { return it }
+
+        var attempt = 0
+        var lastException: Exception? = null
+        while (attempt < 3) {
+            try {
+                cancellation.check()
+                openStream().use { input ->
+                    val mediaContent = InputStreamContent(mimeType, input).apply {
+                        length = if (size >= 0) size else 0
+                    }
+                    val metadata = DriveFile().apply {
+                        this.name = name
+                        parents = listOf(driveFolderId)
+                    }
+                    val request = driveService.files().create(metadata, mediaContent)
+                        .setFields("id,parents")
+                    val uploader = request.mediaHttpUploader
+                    if (size < DIRECT_UPLOAD_LIMIT) {
+                        uploader.isDirectUploadEnabled = true
+                    } else {
+                        uploader.isDirectUploadEnabled = false
+                        uploader.chunkSize = CHUNK_SIZE
+                    }
+                    progressListener?.let { listener ->
+                        uploader.setProgressListener { progress ->
+                            cancellation.check()
+                            listener(progress.numBytesUploaded, if (size >= 0) size else 0)
+                        }
+                    }
+                    val driveFile = request.execute()
+                    verifyParent(driveFile.id, driveFolderId)
+                    return driveFile.id
+                }
+            } catch (e: Exception) {
+                cancellation.check()
+                if (e is CancellationException) throw e
+                lastException = e
+                attempt++
+                Log.w(TAG, "Streaming upload attempt $attempt failed for $name: ${e.message}")
+                if (attempt < 3) {
+                    try {
+                        cancellation.pause(1000L * attempt)
+                    } catch (_: InterruptedException) {
+                        throw CancellationException("Sync interrupted")
+                    }
+                }
+            }
+        }
+        throw lastException ?: IOException("Streaming upload failed after multiple attempts")
+    }
+
+    private fun findExistingFile(folderId: String, name: String, size: Long): String? {
+        val escapedName = name.replace("\\", "\\\\").replace("'", "\\'")
+        var pageToken: String? = null
+        do {
+            val page = driveService.files().list()
+                .setQ("'$folderId' in parents and name = '$escapedName' and trashed = false")
+                .setFields("nextPageToken,files(id,name,size)")
+                .setPageSize(100)
+                .setPageToken(pageToken)
+                .execute()
+            for (file in page.files.orEmpty()) {
+                val driveSize = file.getSize()
+                if (driveSize == size) return file.id
+            }
+            pageToken = page.nextPageToken
+        } while (pageToken != null)
+        return null
+    }
+
+    private fun verifyParent(fileId: String, folderId: String) {
+        val file = driveService.files().get(fileId).setFields("id,parents").execute()
+        if (file.parents.orEmpty().none { it == folderId }) {
+            throw IOException("Uploaded file parent does not match device folder")
+        }
     }
 
     private fun guessMimeType(file: File): String {

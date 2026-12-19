@@ -42,7 +42,7 @@
                     android:id="@+id/tvHeaderTitle"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="SyncDrive"
+                    android:text="PhotoBackup"
                     android:textSize="20sp"
                     android:textStyle="bold"
                     android:textColor="?android:textColorPrimary"
@@ -171,15 +171,57 @@
                                 android:textColor="?android:textColorSecondary" />
                         </LinearLayout>
 
-                        <Button
-                            android:id="@+id/btnSignIn"
-                            android:layout_width="wrap_content"
+                        <LinearLayout
+                            android:layout_width="180dp"
                             android:layout_height="wrap_content"
-                            android:text="@string/sign_in"
-                            style="@style/Widget.Material3.Button.TonalButton" />
+                            android:orientation="vertical"
+                            android:gravity="end">
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="Back up your photos by signing in with Google."
+                                android:textSize="12sp" />
+                            <ProgressBar
+                                android:id="@+id/pbAuth"
+                                style="?android:attr/progressBarStyleSmall"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:visibility="gone" />
+                            <TextView
+                                android:id="@+id/tvAuthError"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:textColor="#B00020"
+                                android:visibility="gone" />
+                            <Button
+                                android:id="@+id/btnSignIn"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/sign_in"
+                                style="@style/Widget.Material3.Button.TonalButton" />
+                        </LinearLayout>
 
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
+
+                <Button
+                    android:id="@+id/btnTestGoogleDrive"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:minHeight="56dp"
+                    android:text="Test Google Drive Connection"
+                    android:visibility="visible"
+                    style="@style/Widget.Material3.Button.TonalButton" />
+
+                <TextView
+                    android:id="@+id/tvGoogleDriveTestResults"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:padding="12dp"
+                    android:textSize="13sp"
+                    android:visibility="gone" />
 
                 <!-- ── Storage Permission Card (shown if needed) ── -->
                 <com.google.android.material.card.MaterialCardView
@@ -223,6 +265,54 @@
                             android:text="@string/grant_storage_permission"
                             style="@style/Widget.Material3.Button.TonalButton" />
 
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/cardDeviceDriveFolder"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    app:cardElevation="2dp"
+                    app:cardCornerRadius="16dp"
+                    app:strokeWidth="1dp"
+                    app:strokeColor="#1F808080">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="16dp">
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Device Google Drive Folder"
+                            android:textStyle="bold"
+                            android:textSize="14sp"
+                            android:textColor="?attr/colorPrimary" />
+
+                        <TextView
+                            android:id="@+id/tvDeviceIdentity"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:id="@+id/tvDeviceDriveFolderStatus"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:textSize="12sp" />
+
+                        <Button
+                            android:id="@+id/btnCreateVerifyDeviceFolder"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:text="Create/Verify Folder"
+                            style="@style/Widget.Material3.Button.TonalButton" />
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
@@ -705,6 +795,69 @@
                 android:text="Tap a folder pair to inspect files backup status"
                 android:textSize="12sp"
                 android:textColor="?android:textColorSecondary" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:text="Phone source folders"
+                android:textStyle="bold"
+                android:textSize="16sp" />
+
+            <Button
+                android:id="@+id/btnAddSourceFolder"
+                android:layout_width="match_parent"
+                android:layout_height="52dp"
+                android:layout_marginTop="6dp"
+                android:text="+ Add Folder"
+                style="@style/Widget.Material3.Button.TonalButton" />
+
+            <TextView
+                android:id="@+id/tvSourceFoldersSummary"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="No source folders selected."
+                android:textSize="12sp" />
+
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/rvSourceFolders"
+                android:layout_width="match_parent"
+                android:layout_height="180dp"
+                android:layout_marginTop="6dp"
+                android:nestedScrollingEnabled="false" />
+
+            <Button
+                android:id="@+id/btnManualUploadTest"
+                android:layout_width="match_parent"
+                android:layout_height="52dp"
+                android:layout_marginTop="10dp"
+                android:text="Manual Upload Test"
+                style="@style/Widget.Material3.Button.TonalButton" />
+
+            <TextView
+                android:id="@+id/tvManualUploadStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="Select a source folder, then one file to upload."
+                android:textSize="13sp"
+                android:textColor="?android:textColorPrimary" />
+
+            <com.google.android.material.switchmaterial.SwitchMaterial
+                android:id="@+id/swAutomaticBackup"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:text="Automatic Backup" />
+
+            <TextView
+                android:id="@+id/tvAutomaticBackupStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Automatic backup status"
+                android:textSize="13sp" />
 
             <ListView
                 android:id="@+id/lvSyncPairs"

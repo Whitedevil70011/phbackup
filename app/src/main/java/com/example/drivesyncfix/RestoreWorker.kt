@@ -70,7 +70,7 @@ class RestoreWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 override fun clear(key: String) { prefs.edit().remove(key).commit() }
             }
             val engine = RestoreEngine(storage, DriveRestoreDownload(applicationContext), pending)
-            val identity = "${account.id ?: account.email}|$source|$destination"
+            val identity = "${account.email}|$source|$destination"
             progress("Reading the Drive folder and all subfolders…", true)
             val snapshot = DriveBackupReader(applicationContext).snapshot(source, checkpoint) {
                 progress("Reading Drive: $it folders listed…")

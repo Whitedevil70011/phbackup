@@ -24,10 +24,18 @@ import androidx.lifecycle.Observer
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.work.*
 import com.example.drivesyncfix.databinding.ActivityMainBinding
-import com.google.android.gms.auth.api.signin.GoogleSignIn
 import java.io.File
 import java.util.concurrent.TimeUnit
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import androidx.activity.result.IntentSenderRequest
+import androidx.credentials.CredentialManager
+import androidx.credentials.GetCredentialRequest
+import androidx.documentfile.provider.DocumentFile
+import androidx.recyclerview.widget.RecyclerView
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.GoogleApiAvailability
 import kotlinx.coroutines.*
 
 class MainActivity : AppCompatActivity() {
@@ -52,15 +60,116 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private val announcementScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var pendingDriveTestAuthorization = false
+    private var pendingDeviceFolderAuthorization = false
+    private var pendingManualUploadAuthorization = false
+    private val driveAuthorizationLauncher = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+        binding.pbAuth.visibility = View.GONE
+        binding.btnSignIn.isEnabled = true
+        val rerunTest = pendingDriveTestAuthorization
+        val rerunDeviceFolder = pendingDeviceFolderAuthorization
+        val rerunManualUpload = pendingManualUploadAuthorization
+        pendingDriveTestAuthorization = false
+        pendingDeviceFolderAuthorization = false
+        pendingManualUploadAuthorization = false
+        if (result.resultCode != RESULT_OK) {
+            showAuthError("Google Drive authorization was denied or cancelled.")
+            if (rerunTest) showGoogleDriveTestResults("SUCCESS", "NOT GRANTED", "FAILED", "N/A", 0)
+            return@registerForActivityResult
+        }
+        try {
+            val authorization = Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(result.data)
+            AuthManager.handleAuthorizationResult(this, authorization)
+            binding.tvAuthError.visibility = View.GONE
+            if (rerunTest) testGoogleDriveConnection()
+            else if (rerunDeviceFolder) ensureDeviceDriveFolder()
+            else if (rerunManualUpload) chooseManualUploadSourceFolder()
+            else updateSignInState()
+        } catch (e: Exception) {
+            showAuthError("Drive authorization failed: ${e.message}")
+            if (rerunTest) showGoogleDriveTestResults("SUCCESS", "NOT GRANTED", "FAILED", "N/A", 0)
+        }
+    }
     private var announcementChecked = false
+    private val sourceFolderStore by lazy { SourceFolderStore(this) }
+    private val sourceFolders = mutableListOf<SourceFolder>()
+    private val sourceFolderStatuses = mutableMapOf<String, String>()
+    private lateinit var sourceFolderAdapter: SourceFolderAdapter
+    private val deviceIdentityManager by lazy { DeviceIdentityManager(this) }
+    private val deviceDriveFolderManager by lazy { DeviceDriveFolderManager(this) }
 
-    private val signInLauncher = registerForActivityResult(
+    private val manualFilePickerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val task = GoogleSignIn.getSignedInAccountFromIntent(result.data)
-        runCatching { task.getResult(com.google.android.gms.common.api.ApiException::class.java) }
-            .onSuccess { updateSignInState() }
-            .onFailure { Toast.makeText(this, "Sign-in failed: ${it.message}", Toast.LENGTH_LONG).show() }
+        if (result.resultCode != RESULT_OK) {
+            binding.tvManualUploadStatus.text = "File selection cancelled."
+            return@registerForActivityResult
+        }
+        val uri = result.data?.data
+        if (uri == null) {
+            binding.tvManualUploadStatus.text = "Android did not return a file."
+            return@registerForActivityResult
+        }
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (_: Exception) {
+            // The picker grant may be temporary and does not need to be persistable.
+        }
+        uploadManualContentUri(uri)
+    }
+
+    private val sourceFolderPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        Log.d("SourceFolderPicker", "Activity result code=${result.resultCode}")
+        if (result.resultCode != RESULT_OK) {
+            Toast.makeText(this, "Folder selection cancelled.", Toast.LENGTH_LONG).show()
+            Log.d("SourceFolderPicker", "Selection cancelled")
+            return@registerForActivityResult
+        }
+        val uri = result.data?.data
+        if (uri == null) {
+            Toast.makeText(this, "Android did not return a valid folder URI.", Toast.LENGTH_LONG).show()
+            Log.e("SourceFolderPicker", "Activity result contained no URI")
+            return@registerForActivityResult
+        }
+        Log.d("SourceFolderPicker", "Valid URI received; scheme=${uri.scheme}")
+        try {
+            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            Log.d("SourceFolderPicker", "Persistable read permission obtained")
+        } catch (e: Exception) {
+            Log.e("SourceFolderPicker", "Persistable permission failed", e)
+            Toast.makeText(
+                this,
+                "Permission error: ${e.message ?: "Android could not grant folder access."}",
+                Toast.LENGTH_LONG
+            ).show()
+            return@registerForActivityResult
+        }
+
+        val document = DocumentFile.fromTreeUri(this, uri)
+        val documentAvailable = document != null && document.exists()
+        Log.d(
+            "SourceFolderPicker",
+            "Document provider available=$documentAvailable canRead=${document?.canRead() == true}"
+        )
+
+        val localFile = treeUriToFile(uri)
+        val name = localFile?.name?.takeIf { it.isNotBlank() }
+            ?: document?.name?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment
+            ?: "Selected folder"
+        val candidate = SourceFolder(
+            id = uri.toString(),
+            name = name,
+            path = runCatching { localFile?.canonicalPath }.getOrNull(),
+            uri = uri.toString()
+        )
+        Log.d("SourceFolderPicker", "Adding selected folder")
+        addSourceFolder(candidate)
     }
 
     private val folderPickerLauncher = registerForActivityResult(
@@ -88,6 +197,74 @@ class MainActivity : AppCompatActivity() {
         promptForDriveDestination(localFile)
     }
 
+    private fun startGoogleSignIn() {
+        val webClientId = getString(R.string.default_web_client_id)
+        if (webClientId.isBlank()) {
+            showAuthError("Google sign-in is not configured. Add your Web OAuth client ID to default_web_client_id.")
+            return
+        }
+        binding.pbAuth.visibility = View.VISIBLE
+        binding.btnSignIn.isEnabled = false
+        binding.tvAuthError.visibility = View.GONE
+        CoroutineScope(Dispatchers.Main).launch {
+            try {
+                val googleIdOption = GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(false)
+                    .setServerClientId(webClientId)
+                    .setAutoSelectEnabled(false)
+                    .build()
+                val request = GetCredentialRequest(listOf(googleIdOption))
+                val result = CredentialManager.create(this@MainActivity).getCredential(this@MainActivity, request)
+                val credential = GoogleIdTokenCredential.createFrom(result.credential.data)
+                AuthManager.setSignedInAccount(this@MainActivity, credential.id)
+                updateSignInState()
+                requestDriveAuthorization()
+            } catch (e: Exception) {
+                binding.pbAuth.visibility = View.GONE
+                binding.btnSignIn.isEnabled = true
+                Log.e("PhotoBackupAuth", "Credential Manager sign-in failed", e)
+                val cause = e.cause?.let { " Cause: ${it::class.java.simpleName}: ${it.message}" }.orEmpty()
+                showAuthError(
+                    "Google sign-in failed (${e::class.java.simpleName}): ${e.message ?: "No detail message"}$cause"
+                )
+            }
+        }
+    }
+
+    private fun requestDriveAuthorization() {
+        binding.pbAuth.visibility = View.VISIBLE
+        binding.btnSignIn.isEnabled = false
+        Identity.getAuthorizationClient(this).authorize(AuthManager.authorizationRequest(this))
+            .addOnSuccessListener { result ->
+                if (result.hasResolution()) {
+                    val pendingIntent = result.pendingIntent
+                    if (pendingIntent == null) { showAuthError("Google Drive authorization could not be started."); return@addOnSuccessListener }
+                    driveAuthorizationLauncher.launch(IntentSenderRequest.Builder(pendingIntent.intentSender).build())
+                } else {
+                    binding.pbAuth.visibility = View.GONE
+                    binding.btnSignIn.isEnabled = true
+                    AuthManager.handleAuthorizationResult(this, result)
+                    binding.tvAuthError.visibility = View.GONE
+                    updateSignInState()
+                }
+            }
+            .addOnFailureListener { error ->
+                binding.pbAuth.visibility = View.GONE
+                binding.btnSignIn.isEnabled = true
+                val playServices = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this)
+                if (playServices != com.google.android.gms.common.ConnectionResult.SUCCESS) {
+                    showAuthError("Google Play Services is missing or needs an update.")
+                } else {
+                    showAuthError("Google Drive authorization failed: ${error.message}")
+                }
+            }
+    }
+
+    private fun showAuthError(message: String) {
+        binding.tvAuthError.text = message
+        binding.tvAuthError.visibility = View.VISIBLE
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -99,14 +276,46 @@ class MainActivity : AppCompatActivity() {
             onClick = { pair -> openPairDetail(pair) }
         )
         binding.lvSyncPairs.adapter = pairAdapter
-
-        binding.btnSignIn.setOnClickListener {
-            signInLauncher.launch(AuthManager.getSignInClient(this).signInIntent)
+        sourceFolders.clear()
+        sourceFolders.addAll(sourceFolderStore.load())
+        sourceFolderAdapter = SourceFolderAdapter(sourceFolders, sourceFolderStatuses) { folder ->
+            removeSourceFolder(folder)
         }
+        binding.rvSourceFolders.layoutManager = LinearLayoutManager(this)
+        binding.rvSourceFolders.adapter = sourceFolderAdapter
+
+        binding.btnSignIn.setOnClickListener { startGoogleSignIn() }
+        binding.btnTestGoogleDrive.setOnClickListener { testGoogleDriveConnection() }
+        binding.btnCreateVerifyDeviceFolder.setOnClickListener { ensureDeviceDriveFolder() }
+        refreshDeviceFolderStatus()
+        binding.btnManualUploadTest.setOnClickListener { chooseManualUploadSourceFolder() }
+        binding.swAutomaticBackup.isChecked = (application as SyncDriveApp).automaticBackupManager.enabled()
+        binding.swAutomaticBackup.setOnCheckedChangeListener { _, checked ->
+            val account = AuthManager.getLastSignedInAccount(this)?.email
+            val folderManager = deviceDriveFolderManager
+            if (checked && (account.isNullOrBlank() || folderManager.getCached(account) == null ||
+                    !folderManager.isVerified(account))) {
+                binding.swAutomaticBackup.isChecked = false
+                binding.tvAutomaticBackupStatus.text = "Cannot enable: sign in and verify the device folder first."
+                return@setOnCheckedChangeListener
+            }
+            (application as SyncDriveApp).automaticBackupManager.setEnabled(checked)
+            refreshAutomaticBackupStatus()
+        }
+        refreshAutomaticBackupStatus()
 
         binding.btnGrantStorage.setOnClickListener { requestAllFilesAccess() }
 
         binding.btnAddSyncFolder.setOnClickListener { openFolderPicker() }
+        binding.btnAddSourceFolder.setOnClickListener {
+            sourceFolderPickerLauncher.launch(
+                Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                    addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            )
+        }
+        refreshSourceFolders()
 
         binding.btnSyncNow.setOnClickListener {
             if (isSyncing) {
@@ -154,16 +363,315 @@ class MainActivity : AppCompatActivity() {
 
         setupHistoryTab()
         switchTab(0)
+        binding.layoutTabStatus.scrollTo(0, 0)
+        binding.btnTestGoogleDrive.visibility = View.VISIBLE
 
         updateSignInState()
         refreshPairsList()
         observeSyncWork()
     }
 
+    private fun refreshDeviceFolderStatus() {
+        val uuid = deviceIdentityManager.getOrCreateUuid()
+        val account = AuthManager.getLastSignedInAccount(this)?.email
+        val cached = account?.let { deviceDriveFolderManager.getCached(it) }
+        binding.tvDeviceIdentity.text =
+            "Device: ${deviceIdentityManager.deviceLabel()}\nUUID: ${deviceIdentityManager.shortUuid(uuid)}"
+        binding.tvDeviceDriveFolderStatus.text = if (cached == null) {
+            "Folder status: Not verified"
+        } else if (deviceDriveFolderManager.isVerified(account)) {
+            "Folder name: ${cached.name}\nFolder ID: ${cached.id}\nFolder status: Verified"
+        } else {
+            "Folder name: ${cached.name}\nFolder ID: ${cached.id}\nFolder status: Stored; verification required"
+        }
+    }
+
+    private fun refreshAutomaticBackupStatus() {
+        val enabled = (application as SyncDriveApp).automaticBackupManager.enabled()
+        CoroutineScope(Dispatchers.Main).launch {
+            val counts = withContext(Dispatchers.IO) {
+                val dao = db.automaticUploadQueueDao()
+                val selected = sourceFolderStore.load()
+                val activePending = dao.getAll().asSequence().filter { entry ->
+                    entry.status in setOf("pending", "retry", "uploading") &&
+                        selected.any { folder ->
+                            val uriActive = folder.uri != null &&
+                                (entry.sourceUri == folder.uri ||
+                                    entry.sourceUri?.startsWith("${folder.uri}/") == true ||
+                                    entry.sourceFolder == folder.name)
+                            val pathActive = folder.path != null && entry.sourcePath != null &&
+                                runCatching {
+                                    val active = File(folder.path).canonicalPath
+                                    val source = File(entry.sourcePath).canonicalPath
+                                    source == active || source.startsWith("$active${File.separator}")
+                                }.getOrDefault(false)
+                            uriActive || pathActive
+                        }
+                }.map { automaticCanonicalSource(it.sourceUri, it.sourcePath) }.distinct().count()
+                ActiveCounts(activePending, dao.completedCount(), dao.failedCount(), dao.pausedRemovedCount())
+            }
+            val uploading = withContext(Dispatchers.IO) {
+                db.automaticUploadQueueDao().getUploading()?.fileName
+            }
+            val last = withContext(Dispatchers.IO) {
+                db.automaticUploadQueueDao().lastFinished()?.takeIf { it.status == "completed" }
+            }
+            val prefs = getSharedPreferences("automatic_backup_status", Context.MODE_PRIVATE)
+            val lastName = prefs.getString("last_success", null)
+            binding.tvAutomaticBackupStatus.text = buildString {
+                append(if (enabled) "Automatic backup: enabled" else "Automatic backup: disabled")
+                append("\nActive pending: ${counts.pending}  Completed: ${counts.completed}  Failed: ${counts.failed}")
+                append("\nPaused (source removed): ${counts.paused}")
+                uploading?.let { append("\nCurrent upload: $it") }
+                lastName?.let { append("\nLast success: $it") }
+                append("\nMonitoring lasts while app process remains active; force-stop or OS termination can stop observers.")
+            }
+        }
+    }
+
+    private data class ActiveCounts(val pending: Int, val completed: Int, val failed: Int, val paused: Int)
+
+    private fun automaticCanonicalSource(uri: String?, path: String?): String {
+        path?.let {
+            return runCatching { "path:${File(it).canonicalPath}" }.getOrDefault("path:$it")
+        }
+        if (uri != null) {
+            runCatching {
+                val raw = Uri.parse(uri).toString()
+                val documentId = Uri.decode(raw.substringAfter("document/"))
+                if (documentId.startsWith("primary:")) {
+                    return "path:${File(Environment.getExternalStorageDirectory(), documentId.substringAfter(':')).canonicalPath}"
+                }
+            }
+            return "uri:$uri"
+        }
+        return ""
+    }
+
+    private fun chooseManualUploadSourceFolder() {
+        if (sourceFolders.isEmpty()) {
+            binding.tvManualUploadStatus.text = "No source folders selected. Add one in Synced Folders first."
+            return
+        }
+        val names = sourceFolders.map { it.name }.toTypedArray()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Choose source folder")
+            .setItems(names) { _, which ->
+                val folder = sourceFolders[which]
+                val treeUri = folder.uri?.let(Uri::parse)
+                if (treeUri != null) {
+                    manualFilePickerLauncher.launch(
+                        Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                putExtra(DocumentsContract.EXTRA_INITIAL_URI, treeUri)
+                            }
+                        }
+                    )
+                } else {
+                    folder.path?.let { browseLocalSourceFiles(File(it)) }
+                        ?: run { binding.tvManualUploadStatus.text = "Selected source folder has no accessible URI or path." }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun browseLocalSourceFiles(root: File) {
+        val files = root.walkTopDown()
+            .onEnter { it.canRead() }
+            .filter { it.isFile && it.canRead() }
+            .sortedBy { it.relativeTo(root).path }
+            .toList()
+        if (files.isEmpty()) {
+            binding.tvManualUploadStatus.text = "No readable files found in ${root.name}."
+            return
+        }
+        val labels = files.map { it.relativeTo(root).path }.toTypedArray()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Choose one file")
+            .setItems(labels) { _, which -> uploadManualLocalFile(files[which]) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun uploadManualContentUri(uri: Uri) {
+        val account = AuthManager.getLastSignedInAccount(this)?.email
+        if (account.isNullOrBlank()) {
+            binding.tvManualUploadStatus.text = "Sign in first, then verify the device folder."
+            return
+        }
+        val cached = deviceDriveFolderManager.getCached(account)
+        if (cached == null || !deviceDriveFolderManager.isVerified(account)) {
+            binding.tvManualUploadStatus.text = "No verified saved device folder. Complete and verify Phase 4 first."
+            return
+        }
+        val document = DocumentFile.fromSingleUri(this, uri)
+        val name = document?.name
+            ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: "selected-file"
+        val size = document?.length()?.takeIf { it >= 0 }
+            ?: contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getLong(cursor.getColumnIndexOrThrow(android.provider.OpenableColumns.SIZE)) else -1
+            } ?: -1
+        val mime = document?.type ?: contentResolver.getType(uri) ?: "application/octet-stream"
+
+        binding.tvManualUploadStatus.text = "$name\nStarting upload..."
+        CoroutineScope(Dispatchers.Main).launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val uploadManager = DriveUploadManager(applicationContext) {
+                        AuthManager.getFreshAccessToken(applicationContext)
+                    }
+                    uploadManager.uploadStream(name, size, mime, cached.id, {
+                        contentResolver.openInputStream(uri)
+                            ?: throw java.io.IOException("Could not open selected file")
+                    }) { bytes, total ->
+                        val safeTotal = if (total > 0) total else size
+                        runOnUiThread {
+                            binding.tvManualUploadStatus.text =
+                                "$name\nUploading ${formatBytes(bytes)} / ${formatBytes(safeTotal)}"
+                        }
+                    }
+                }
+            }
+            result.fold(
+                onSuccess = { fileId ->
+                    binding.tvManualUploadStatus.text =
+                        "$name\nUpload successful.\nDrive file ID: $fileId"
+                },
+                onFailure = { error ->
+                    if (error is AuthManager.AuthorizationRequiredException) {
+                        pendingManualUploadAuthorization = true
+                        requestDriveAuthorization()
+                    } else {
+                        binding.tvManualUploadStatus.text = "$name\nUpload failed: ${error.message ?: error::class.java.simpleName}"
+                    }
+                }
+            )
+        }
+    }
+
+    private fun uploadManualLocalFile(file: File) {
+        val account = AuthManager.getLastSignedInAccount(this)?.email
+        if (account.isNullOrBlank()) {
+            binding.tvManualUploadStatus.text = "Sign in first, then verify the device folder."
+            return
+        }
+        val cached = deviceDriveFolderManager.getCached(account)
+        if (cached == null || !deviceDriveFolderManager.isVerified(account)) {
+            binding.tvManualUploadStatus.text = "No verified saved device folder. Complete and verify Phase 4 first."
+            return
+        }
+        if (!file.exists() || !file.canRead()) {
+            binding.tvManualUploadStatus.text = "File is no longer readable: ${file.name}"
+            return
+        }
+        binding.tvManualUploadStatus.text = "${file.name}\nStarting upload..."
+        CoroutineScope(Dispatchers.Main).launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val uploadManager = DriveUploadManager(applicationContext) {
+                        AuthManager.getFreshAccessToken(applicationContext)
+                    }
+                    uploadManager.uploadFile(file, cached.id) { bytes, total ->
+                        runOnUiThread {
+                            binding.tvManualUploadStatus.text =
+                                "${file.name}\nUploading ${formatBytes(bytes)} / ${formatBytes(total)}"
+                        }
+                    }
+                }
+            }
+            result.fold(
+                onSuccess = { fileId ->
+                    binding.tvManualUploadStatus.text =
+                        "${file.name}\nUpload successful.\nDrive file ID: $fileId"
+                },
+                onFailure = { error ->
+                    if (error is AuthManager.AuthorizationRequiredException) {
+                        pendingManualUploadAuthorization = true
+                        requestDriveAuthorization()
+                    } else {
+                        binding.tvManualUploadStatus.text =
+                            "${file.name}\nUpload failed: ${error.message ?: error::class.java.simpleName}"
+                    }
+                }
+            )
+        }
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        if (bytes < 1024) return "$bytes B"
+        val kb = bytes / 1024.0
+        if (kb < 1024) return String.format(java.util.Locale.US, "%.1f KB", kb)
+        val mb = kb / 1024.0
+        if (mb < 1024) return String.format(java.util.Locale.US, "%.1f MB", mb)
+        return String.format(java.util.Locale.US, "%.1f GB", mb / 1024.0)
+    }
+
+    private fun ensureDeviceDriveFolder() {
+        val account = AuthManager.getLastSignedInAccount(this)?.email
+        if (account.isNullOrBlank()) {
+            binding.tvDeviceDriveFolderStatus.text = "Authorization failed: Sign in first."
+            return
+        }
+        binding.tvDeviceDriveFolderStatus.text = "Creating device folder..."
+        binding.btnCreateVerifyDeviceFolder.isEnabled = false
+        CoroutineScope(Dispatchers.Main).launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val uuid = deviceIdentityManager.getOrCreateUuid()
+                    val folderName = deviceIdentityManager.folderName(uuid)
+                    deviceDriveFolderManager.ensureFolder(account, uuid, folderName)
+                }.fold(
+                    onSuccess = { "success" to it },
+                    onFailure = { error ->
+                        val message = when (error) {
+                            is DeviceDriveFolderManager.DuplicateFoldersException ->
+                                "Multiple matching device folders found; using canonical folder: ${error.folders.first().name}"
+                            is DeviceDriveFolderManager.FolderVerificationException ->
+                                "Folder verification failed: ${error.message ?: "Drive folder metadata did not match"}"
+                            is AuthManager.AuthorizationRequiredException ->
+                                "Authorization required"
+                            is java.net.SocketTimeoutException -> "Network error: Drive request timed out"
+                            is java.io.IOException -> "Network error: ${error.message ?: "Drive request failed"}"
+                            else -> "Folder creation failed: ${error.message ?: error::class.java.simpleName}"
+                        }
+                        message to null
+                    }
+                )
+            }
+            binding.btnCreateVerifyDeviceFolder.isEnabled = true
+            if (result.first == "Authorization required") {
+                pendingDeviceFolderAuthorization = true
+                requestDriveAuthorization()
+            } else if (result.second != null) {
+                val folder = result.second!!
+                binding.tvDeviceDriveFolderStatus.text =
+                    "Folder name: ${folder.name}\nFolder ID: ${folder.id}\nFolder status: Verified"
+                refreshDeviceFolderStatus()
+            } else {
+                binding.tvDeviceDriveFolderStatus.text = result.first
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         updateSignInState()
+        refreshDeviceFolderStatus()
+        refreshAutomaticBackupStatus()
+        val automaticManager = (application as SyncDriveApp).automaticBackupManager
+        if (automaticManager.enabled()) {
+            automaticManager.start()
+            automaticManager.reconcileNow()
+        }
         refreshPairsList()
+        if (binding.layoutTabFolders.visibility == View.VISIBLE) {
+            reloadSourceFoldersForUi()
+        }
         updateRetryFailedButton()
         checkAnnouncement()
         refreshScheduleDetails()
@@ -216,11 +724,14 @@ class MainActivity : AppCompatActivity() {
 
         when (tabIndex) {
             0 -> {
+                binding.layoutTabStatus.scrollTo(0, 0)
+                binding.btnTestGoogleDrive.visibility = View.VISIBLE
                 val acc = AuthManager.getLastSignedInAccount(this)
                 binding.tvHeaderSubtitle.text = acc?.email ?: "Google Drive Cloud Sync"
             }
             1 -> {
                 binding.tvHeaderSubtitle.text = "Synced Folder Pairs"
+                reloadSourceFoldersForUi()
                 refreshPairsList()
             }
             2 -> {
@@ -269,6 +780,97 @@ class MainActivity : AppCompatActivity() {
 
         binding.tvEmptyHistoryMain.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
         binding.rvSyncLogsMain.visibility = if (filtered.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    private fun showGoogleDriveTestResults(
+        signIn: String,
+        authorization: String,
+        apiConnection: String,
+        httpCode: String,
+        fileCount: Int
+    ) {
+        binding.tvGoogleDriveTestResults.visibility = View.VISIBLE
+        binding.tvGoogleDriveTestResults.text =
+            "Google Sign-In: $signIn\n" +
+            "Google Drive Authorization: $authorization\n" +
+            "Google Drive API Connection: $apiConnection\n" +
+            "HTTP response code: $httpCode\n" +
+            "Number of accessible files: $fileCount"
+    }
+
+    private fun testGoogleDriveConnection() {
+        val signedIn = AuthManager.getLastSignedInAccount(this) != null
+        if (!signedIn) {
+            showGoogleDriveTestResults("FAILED", "NOT GRANTED", "FAILED", "N/A", 0)
+            return
+        }
+
+        binding.tvGoogleDriveTestResults.visibility = View.VISIBLE
+        binding.tvGoogleDriveTestResults.text = "Checking Google Drive authorization..."
+        Identity.getAuthorizationClient(this).authorize(AuthManager.authorizationRequest(this))
+            .addOnSuccessListener { result ->
+                if (result.hasResolution()) {
+                    val pendingIntent = result.pendingIntent
+                    if (pendingIntent == null) {
+                        showGoogleDriveTestResults("SUCCESS", "NOT GRANTED", "FAILED", "N/A", 0)
+                        return@addOnSuccessListener
+                    }
+                    pendingDriveTestAuthorization = true
+                    driveAuthorizationLauncher.launch(IntentSenderRequest.Builder(pendingIntent.intentSender).build())
+                    return@addOnSuccessListener
+                }
+
+                try {
+                    AuthManager.handleAuthorizationResult(this, result)
+                    val token = result.accessToken
+                    if (token.isNullOrBlank()) {
+                        showGoogleDriveTestResults("SUCCESS", "NOT GRANTED", "FAILED", "N/A", 0)
+                    } else {
+                        requestGoogleDriveFiles(token)
+                    }
+                } catch (_: Exception) {
+                    showGoogleDriveTestResults("SUCCESS", "NOT GRANTED", "FAILED", "N/A", 0)
+                }
+            }
+            .addOnFailureListener {
+                showGoogleDriveTestResults("SUCCESS", "NOT GRANTED", "FAILED", "N/A", 0)
+            }
+    }
+
+    private fun requestGoogleDriveFiles(accessToken: String) {
+        CoroutineScope(Dispatchers.Main).launch {
+            val response = withContext(Dispatchers.IO) {
+                var connection: java.net.HttpURLConnection? = null
+                try {
+                    val url = java.net.URL(
+                        "https://www.googleapis.com/drive/v3/files?pageSize=1&fields=files(id%2Cname%2CmimeType)&q=trashed%3Dfalse"
+                    )
+                    connection = url.openConnection() as java.net.HttpURLConnection
+                    connection.requestMethod = "GET"
+                    connection.setRequestProperty("Authorization", "Bearer $accessToken")
+                    connection.connectTimeout = 15000
+                    connection.readTimeout = 15000
+                    val code = connection.responseCode
+                    val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+                    val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    val count = if (code in 200..299) {
+                        org.json.JSONObject(body).optJSONArray("files")?.length() ?: 0
+                    } else 0
+                    code.toString() to count
+                } catch (_: Exception) {
+                    "-1" to 0
+                } finally {
+                    connection?.disconnect()
+                }
+            }
+            showGoogleDriveTestResults(
+                "SUCCESS",
+                "GRANTED",
+                if (response.first == "200") "SUCCESS" else "FAILED",
+                response.first,
+                response.second
+            )
+        }
     }
 
     private fun updateSignInState() {
@@ -618,6 +1220,175 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun refreshSourceFolders() {
+        sourceFolderAdapter.update(sourceFolders, sourceFolderStatuses)
+        binding.tvSourceFoldersSummary.text =
+            if (sourceFolders.isEmpty()) "No source folders selected."
+            else "${sourceFolders.size} source folder(s) selected."
+        binding.tvSourceFoldersSummary.visibility = View.VISIBLE
+        Log.d(
+            "SourceFoldersUI",
+            "Refresh summary='${binding.tvSourceFoldersSummary.text}' adapterCount=${sourceFolderAdapter.itemCount} emptyStateVisible=${sourceFolders.isEmpty()}"
+        )
+        sourceFolders.forEach { scanSourceFolder(it) }
+    }
+
+    private fun reloadSourceFoldersForUi() {
+        val loaded = sourceFolderStore.load()
+        sourceFolders.clear()
+        sourceFolders.addAll(loaded)
+        refreshSourceFolders()
+        Log.d("SourceFoldersUI", "Reloaded folders count=${loaded.size}")
+    }
+
+    private fun addSourceFolder(candidate: SourceFolder) {
+        if (sourceFolderStore.normalizedPath(candidate) != null) {
+            val path = candidate.path ?: return
+            if (FolderRelationship.isBlockedSharedRelativePath(path)) {
+                Toast.makeText(this, "Cannot sync folder inside Android/data or Android/obb. These are restricted by Scoped Storage.", Toast.LENGTH_LONG).show()
+                return
+            }
+        }
+
+        val childrenInsideSelected = sourceFolders.filter { selected ->
+            sourceFolderStore.isDuplicateOrChild(selected, candidate).first
+        }
+        if (childrenInsideSelected.isNotEmpty()) {
+            val message = sourceFolderStore.isDuplicateOrChild(childrenInsideSelected.first(), candidate).second
+                ?: "This folder is already included in a selected folder."
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val children = sourceFolders.filter { selected ->
+            sourceFolderStore.candidateContainsSelected(candidate, selected)
+        }
+        if (children.isNotEmpty()) {
+            val names = children.joinToString(", ") { it.name }
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Replace with parent folder?")
+                .setMessage("${candidate.name} contains an already selected folder: $names. Selecting ${candidate.name} will make the existing selection redundant.")
+                .setPositiveButton("Replace") { _, _ ->
+                    sourceFolders.removeAll(children)
+                    sourceFolders.add(candidate)
+                    persistSourceFolders(candidate)
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+            return
+        }
+
+        if (sourceFolderStore.normalizedPath(candidate) == null && sourceFolders.isNotEmpty()) {
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Confirm folder selection")
+                .setMessage("The app cannot reliably verify overlap for this folder provider. Add it anyway?")
+                .setPositiveButton("Add") { _, _ ->
+                    sourceFolders.add(candidate)
+                    persistSourceFolders(candidate)
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        } else {
+            sourceFolders.add(candidate)
+            persistSourceFolders(candidate)
+        }
+    }
+
+    private fun persistSourceFolders(candidate: SourceFolder) {
+        if (!sourceFolderStore.save(sourceFolders)) {
+            sourceFolders.removeAll { it.id == candidate.id }
+            sourceFolderAdapter.update(sourceFolders, sourceFolderStatuses)
+            binding.tvSourceFoldersSummary.text =
+                if (sourceFolders.isEmpty()) "No source folders selected."
+                else "${sourceFolders.size} source folder(s) selected."
+            Toast.makeText(this, "Folder could not be saved. Please try again.", Toast.LENGTH_LONG).show()
+            Log.e("SourceFolderStore", "Save verification failed")
+            return
+        }
+        val persisted = sourceFolderStore.load()
+        sourceFolders.clear()
+        sourceFolders.addAll(persisted)
+        refreshSourceFolders()
+        val automaticManager = (application as SyncDriveApp).automaticBackupManager
+        if (automaticManager.enabled()) {
+            automaticManager.start()
+            automaticManager.reconcileNow()
+        }
+        Toast.makeText(this, "Folder added successfully.", Toast.LENGTH_LONG).show()
+        Log.d("SourceFolderStore", "Folder added and reload verified count=${persisted.size}")
+    }
+
+    private fun removeSourceFolder(folder: SourceFolder) {
+        sourceFolders.removeAll { it.id == folder.id }
+        sourceFolderStatuses.remove(folder.id)
+        sourceFolderStore.save(sourceFolders)
+        (application as SyncDriveApp).automaticBackupManager.pauseRemovedSourceFolder(folder)
+        folder.uri?.let { uriString ->
+            runCatching {
+                contentResolver.releasePersistableUriPermission(
+                    Uri.parse(uriString),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        }
+        refreshSourceFolders()
+        refreshAutomaticBackupStatus()
+    }
+
+    private fun scanSourceFolder(folder: SourceFolder) {
+        sourceFolderStatuses[folder.id] = "Access: Checking…"
+        sourceFolderAdapter.update(sourceFolders, sourceFolderStatuses)
+        CoroutineScope(Dispatchers.Main).launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    if (folder.uri != null) {
+                        val document = DocumentFile.fromTreeUri(this@MainActivity, Uri.parse(folder.uri))
+                            ?: return@withContext "Access: Failed\nNo readable folder provider."
+                        var files = 0
+                        var nestedFolders = 0
+                        fun walk(directory: DocumentFile) {
+                            for (child in directory.listFiles()) {
+                                if (child.isDirectory) {
+                                    nestedFolders++
+                                    walk(child)
+                                } else if (child.isFile) {
+                                    files++
+                                }
+                            }
+                        }
+                        if (!document.isDirectory) return@withContext "Access: Failed\nSelected item is not a folder."
+                        walk(document)
+                        "Access: Granted\nFiles found: $files\nNested folders: $nestedFolders"
+                    } else {
+                        val root = folder.path?.let(::File)
+                        if (root == null || !root.exists() || !root.isDirectory) {
+                            return@withContext "Access: Failed\nFolder is not available."
+                        }
+                        var files = 0
+                        var nestedFolders = 0
+                        fun walk(directory: File) {
+                            val entries = directory.listFiles() ?: return
+                            for (entry in entries) {
+                                if (entry.isDirectory) {
+                                    nestedFolders++
+                                    walk(entry)
+                                } else if (entry.isFile) {
+                                    files++
+                                }
+                            }
+                        }
+                        walk(root)
+                        "Access: Granted\nFiles found: $files\nNested folders: $nestedFolders"
+                    }
+                } catch (e: Exception) {
+                    "Access: Failed\n${e.message ?: "Folder could not be read."}"
+                }
+            }
+            sourceFolderStatuses[folder.id] = result
+            sourceFolderAdapter.update(sourceFolders, sourceFolderStatuses)
+        }
+    }
+
     private fun showFolderBrowser(currentDir: File) {
         val rootDir = Environment.getExternalStorageDirectory()
         val dir = if (currentDir.exists() && currentDir.isDirectory) currentDir else rootDir
@@ -751,6 +1522,10 @@ class MainActivity : AppCompatActivity() {
                     if (docId.startsWith("/storage/")) {
                         return File(docId)
                     }
+                    if (docId.contains(":") && docId.startsWith("primary", ignoreCase = true)) {
+                        val relativePath = docId.substringAfter(":")
+                        return File(Environment.getExternalStorageDirectory(), relativePath)
+                    }
                     val downloadId = docId.substringAfterLast(":")
                     if (downloadId.toLongOrNull() != null) {
                         val contentUri = ContentUris.withAppendedId(
@@ -758,6 +1533,8 @@ class MainActivity : AppCompatActivity() {
                             downloadId.toLong()
                         )
                         getDataColumn(contentUri)?.let { return File(it) }
+                        val downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                        return downloadDir
                     }
                 }
                 val downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)

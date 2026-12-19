@@ -1,68 +1,74 @@
 package com.example.drivesyncfix
 
+import android.accounts.Account
 import android.content.Context
-import com.google.android.gms.auth.GoogleAuthUtil
-import com.google.android.gms.auth.api.signin.GoogleSignIn
-import com.google.android.gms.auth.api.signin.GoogleSignInAccount
-import com.google.android.gms.auth.api.signin.GoogleSignInClient
-import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.Scope
+import com.google.android.gms.tasks.Tasks
 
-/**
- * Wraps Google Sign-In + access token retrieval for Drive API calls.
- *
- * You must create your own OAuth client in Google Cloud Console (see README)
- * and enable the Drive API there -- this app has no bundled credentials.
- */
 object AuthManager {
+    const val DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+    data class SignedInAccount(val email: String)
+    class AuthorizationRequiredException(message: String = "Google Drive authorization is required") : IllegalStateException(message)
 
-    // Full Drive access -- needed because we're writing into a pre-existing folder
-    // (your current upload destination with prior data in it), not one this app
-    // creates itself. drive.file scope can't see/write into folders it didn't
-    // create or that weren't explicitly granted via the Google Picker, so it
-    // won't work for "use my existing folder" without extra picker plumbing.
-    //
-    // This is fine for personal/sideloaded use -- you'll see a one-time
-    // "Google hasn't verified this app" warning during sign-in since you're
-    // using your own unreviewed OAuth client. Click Advanced -> Go to
-    // DriveSyncFix (unsafe) to proceed. That warning exists because Google
-    // hasn't reviewed the app, not because anything is actually wrong with it.
-    private const val DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
+    private const val PREFS = "photobackup_auth"
+    private const val KEY_EMAIL = "signed_in_email"
+    @Volatile private var cachedAccessToken: String? = null
 
-    fun getSignInClient(context: Context): GoogleSignInClient {
-        val options = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
-            .requestEmail()
-            .requestScopes(Scope(DRIVE_SCOPE))
-            .build()
-        return GoogleSignIn.getClient(context, options)
-    }
+    fun getLastSignedInAccount(context: Context): SignedInAccount? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_EMAIL, null)
+            ?.takeIf { it.isNotBlank() }?.let(::SignedInAccount)
 
-    fun getLastSignedInAccount(context: Context): GoogleSignInAccount? =
-        GoogleSignIn.getLastSignedInAccount(context)
-
-    @Volatile private var cachedToken: String? = null
-
-    /**
-     * Blocking call -- must run off the main thread. Fetches an OAuth2 access token.
-     */
-    fun getFreshAccessToken(context: Context): String {
-        cachedToken?.let { return it }
-        return refreshAccessToken(context)
-    }
-
-    /**
-     * Clears the cached token and forces GoogleAuthUtil to fetch a brand new token from Google.
-     * Call this when an HTTP 401 occurs.
-     */
     @Synchronized
-    fun refreshAccessToken(context: Context): String {
-        val account = getLastSignedInAccount(context)
-            ?: throw IllegalStateException("No signed-in Google account")
-        cachedToken?.let { token ->
-            runCatching { GoogleAuthUtil.clearToken(context, token) }
+    fun setSignedInAccount(context: Context, email: String) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val previous = prefs.getString(KEY_EMAIL, null)
+        if (previous != null && previous != email) {
+            cachedAccessToken = null
+            prefs.edit().remove("drive_authorized").apply()
         }
-        val newToken = GoogleAuthUtil.getToken(context, account.account!!, "oauth2:$DRIVE_SCOPE")
-        cachedToken = newToken
-        return newToken
+        prefs.edit().putString(KEY_EMAIL, email).apply()
+    }
+
+    fun markDriveAuthorized(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("drive_authorized", true).apply()
+    }
+
+    fun isDriveAuthorized(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("drive_authorized", false)
+
+    fun clearCachedAccessToken() { cachedAccessToken = null }
+    fun cacheAccessToken(token: String) { cachedAccessToken = token }
+
+    fun getFreshAccessToken(context: Context): String {
+        cachedAccessToken?.let { return it }
+        val account = getLastSignedInAccount(context)?.email ?: throw IllegalStateException("No signed-in Google account")
+        val result = Tasks.await(Identity.getAuthorizationClient(context).authorize(authorizationRequest(context)))
+        if (result.hasResolution()) throw AuthorizationRequiredException()
+        val token = result.accessToken ?: throw AuthorizationRequiredException("Google did not return a Drive access token")
+        cachedAccessToken = token
+        markDriveAuthorized(context)
+        return token
+    }
+
+    fun refreshAccessToken(context: Context): String {
+        clearCachedAccessToken()
+        return getFreshAccessToken(context)
+    }
+
+    fun authorizationRequest(context: Context): AuthorizationRequest {
+        val account = getLastSignedInAccount(context)?.email ?: throw IllegalStateException("No signed-in Google account")
+        return AuthorizationRequest.builder()
+            .setAccount(Account(account, "com.google"))
+            .setRequestedScopes(listOf(Scope(DRIVE_SCOPE)))
+            .build()
+    }
+
+    fun handleAuthorizationResult(context: Context, result: AuthorizationResult) {
+        val token = result.accessToken ?: throw AuthorizationRequiredException("Google did not return a Drive access token")
+        cacheAccessToken(token)
+        markDriveAuthorized(context)
     }
 }
