@@ -9,206 +9,619 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
+import androidx.work.WorkManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import androidx.work.WorkManager
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 
 class AutomaticBackupManager(private val context: Context) {
     companion object {
         const val PREFS = "automatic_backup"
         const val ENABLED = "enabled"
+        const val NEW_FILES_ONLY = "new_files_only"
+        const val STATUS_PREFS = "automatic_backup_status"
+        const val KEY_LAST_INIT_ERROR = "last_init_error"
+        private const val BASELINE_PREFIX = "baseline_initialized_"
+        private const val TAG = "AutomaticBackup"
+        private const val FILE_DEBOUNCE_MS = 1000L
+        private const val CLOSE_WRITE_SETTLE_MS = 300L
+        private const val SIZE_STABILITY_CHECK_MS = 250L
+        private const val STALE_CLAIM_MS = 10L * 60L * 1000L
+
+        fun isEnabled(context: Context): Boolean =
+            context.applicationContext
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(ENABLED, false)
+
+        fun isNewFilesOnly(context: Context): Boolean =
+            context.applicationContext
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(NEW_FILES_ONLY, true)
     }
 
-    private val scope = CoroutineScope(Dispatchers.IO)
-    private val handlers = mutableMapOf<String, android.os.Handler>()
-    private val fileObservers = mutableMapOf<String, FileObserver>()
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val initMutex = Mutex()
+    private val debounceHandler = Handler(Looper.getMainLooper())
+    private val pendingFileRunnables = ConcurrentHashMap<String, Runnable>()
+    private val fileObservers = ConcurrentHashMap<String, FileObserver>()
     private val registeredMediaUris = mutableSetOf<String>()
-    private val mediaObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+    private val safObservers = ConcurrentHashMap<String, ContentObserver>()
+
+    private val mediaObserver = object : ContentObserver(debounceHandler) {
         override fun onChange(selfChange: Boolean) {
-            scanMediaStore()
+            scheduleMediaStoreScan()
+        }
+
+        override fun onChange(selfChange: Boolean, uri: Uri?) {
+            scheduleMediaStoreScan()
         }
     }
-    private val safObservers = mutableMapOf<String, ContentObserver>()
 
-    fun enabled(): Boolean = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(ENABLED, false)
+    @Volatile
+    private var mediaScanPending = false
+    private val mediaScanRunnable = Runnable {
+        mediaScanPending = false
+        scanMediaStore()
+    }
+
+    @Volatile
+    private var initialized = false
+
+    fun enabled(): Boolean = isEnabled(appContext)
+
+    fun newFilesOnly(): Boolean = isNewFilesOnly(appContext)
+
+    fun setNewFilesOnly(enabled: Boolean) {
+        appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(NEW_FILES_ONLY, enabled)
+            .apply()
+    }
 
     fun setEnabled(enabled: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(ENABLED, enabled).apply()
-        if (enabled) start() else stop()
+        appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(ENABLED, enabled)
+            .apply()
+        if (enabled) {
+            BackgroundBackupScheduler.scheduleAll(appContext, replaceContentTrigger = true)
+            start()
+        } else {
+            BackgroundBackupScheduler.cancelAll(appContext)
+            stop()
+        }
     }
 
+    /**
+     * Non-blocking entry point safe to call from Application.onCreate() or MainActivity.onResume().
+     * All Room and filesystem operations run strictly on Dispatchers.IO.
+     */
     fun start() {
         if (!enabled() || !ready()) {
-            Log.d("AutomaticBackup", "Start skipped enabled=${enabled()} ready=${ready()}")
+            Log.d(TAG, "Start skipped enabled=${enabled()} ready=${ready()}")
             return
         }
-        Log.d("AutomaticBackup", "Start requested")
         scope.launch {
-            try {
-                pauseEntriesOutsideSelectedFolders()
-                withContext(Dispatchers.Main) {
-                    if (!enabled() || !ready()) return@withContext
-                    registerMonitoring()
-                    reconcileNow()
-                }
-            } catch (e: Exception) {
-                Log.e("AutomaticBackup", "Automatic backup startup/reconciliation failed", e)
-            }
+            startAsync()
         }
     }
 
-    private fun registerMonitoring() {
-        for (uri in MediaStoreUris) {
-            val key = uri.toString()
-            if (registeredMediaUris.add(key)) {
-                context.contentResolver.registerContentObserver(uri, true, mediaObserver)
-                Log.d("AutomaticBackup", "MediaStore observer registered uri=$key")
-            }
+    /**
+     * Serialized asynchronous startup: consolidates duplicates, pauses orphaned entries,
+     * registers observers once, and triggers reconciliation + worker drain if eligible work exists.
+     */
+    suspend fun startAsync() = withContext(Dispatchers.IO) {
+        if (!enabled() || !ready()) {
+            Log.d(TAG, "startAsync skipped enabled=${enabled()} ready=${ready()}")
+            return@withContext
         }
-        val folders = SourceFolderStore(context).load()
-        Log.d("AutomaticBackup", "Folder access granted count=${folders.size}")
-        for (folder in folders) {
-            folder.path?.let {
-                val file = File(it)
-                Log.d("AutomaticBackup", "Folder access path usable=${file.exists() && file.canRead()} name=${folder.name}")
-                startPhysicalObserver(file)
-            }
-            folder.uri?.let {
-                Log.d("AutomaticBackup", "SAF folder access uri registered name=${folder.name}")
-                startSafObserver(Uri.parse(it))
+        initMutex.withLock {
+            if (!enabled() || !ready()) return@withLock
+            try {
+                clearInitError()
+                val db = SyncDatabase.getInstance(appContext)
+                db.automaticUploadQueueDao().recoverStaleClaims(
+                    staleBeforeMs = System.currentTimeMillis() - STALE_CLAIM_MS
+                )
+                consolidateQueue(db)
+                pauseEntriesOutsideSelectedFolders(db)
+                // Always arm OS-level ContentUriTriggers + 15-min periodic fallback so
+                // background detection continues after this process exits or is killed.
+                BackgroundBackupScheduler.scheduleAll(appContext, replaceContentTrigger = false)
+                registerMonitoring()
+                initialized = true
+                val queued = runBackgroundReconciliation(db)
+                BackgroundBackupScheduler.saveScanResult(
+                    appContext,
+                    queued,
+                    "[startup] reconciled selected folders, queued $queued new"
+                )
+                enqueueIfEligible(db)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.e(TAG, "Automatic backup startup/reconciliation failed", e)
+                saveInitError(e.message ?: e::class.java.simpleName)
             }
         }
     }
 
     fun stop() {
-        runCatching { context.contentResolver.unregisterContentObserver(mediaObserver) }
-        registeredMediaUris.clear()
-        fileObservers.values.forEach { it.stopWatching() }
+        scope.launch {
+            initMutex.withLock {
+                stopObservers()
+                initialized = false
+            }
+        }
+    }
+
+    private fun stopObservers() {
+        runCatching { appContext.contentResolver.unregisterContentObserver(mediaObserver) }
+        synchronized(registeredMediaUris) { registeredMediaUris.clear() }
+        fileObservers.values.forEach { runCatching { it.stopWatching() } }
         fileObservers.clear()
-        for ((_, observer) in safObservers) runCatching { context.contentResolver.unregisterContentObserver(observer) }
+        safObservers.values.forEach { runCatching { appContext.contentResolver.unregisterContentObserver(it) } }
         safObservers.clear()
-        handlers.clear()
+        pendingFileRunnables.values.forEach { debounceHandler.removeCallbacks(it) }
+        pendingFileRunnables.clear()
+        debounceHandler.removeCallbacks(mediaScanRunnable)
+        mediaScanPending = false
     }
 
     fun reconcileNow() {
         if (!enabled() || !ready()) return
-        Log.d("AutomaticBackup", "Reconciliation scan started")
+        Log.d(TAG, "Reconciliation scan requested")
         scope.launch {
             try {
-                pauseEntriesOutsideSelectedFolders()
-                val folders = SourceFolderStore(context).load()
-                for (folder in folders) {
-                    folder.path?.let { root -> reconcilePhysicalTree(File(root)) }
+                val db = SyncDatabase.getInstance(appContext)
+                if (!initialized) {
+                    startAsync()
+                    return@launch
                 }
-                withContext(Dispatchers.Main) {
-                    val selected = SourceFolderStore(context).load()
-                    for (folder in selected) {
-                        folder.uri?.let { startSafObserver(Uri.parse(it)) }
-                    }
+                initMutex.withLock {
+                    pauseEntriesOutsideSelectedFolders(db)
+                    BackgroundBackupScheduler.scheduleAll(appContext, replaceContentTrigger = false)
+                    registerMonitoring()
                 }
-                scanMediaStore()
+                val queued = runBackgroundReconciliation(db)
+                BackgroundBackupScheduler.saveScanResult(
+                    appContext,
+                    queued,
+                    "[resume] reconciled selected folders, queued $queued new"
+                )
+                enqueueIfEligible(db)
             } catch (e: Exception) {
-                Log.e("AutomaticBackup", "Reconciliation failed", e)
+                if (e is CancellationException) throw e
+                Log.e(TAG, "Reconciliation failed", e)
+                saveInitError(e.message ?: e::class.java.simpleName)
             }
         }
     }
 
-    private suspend fun pauseEntriesOutsideSelectedFolders() {
-        withContext(Dispatchers.IO) {
-            val dao = SyncDatabase.getInstance(context).automaticUploadQueueDao()
-            val selected = SourceFolderStore(context).load()
-            val now = System.currentTimeMillis()
-            for (entry in dao.getAll()) {
-                if (entry.status !in setOf("pending", "retry", "uploading")) continue
-                val active = selected.any { folder ->
-                    val sourceUri = entry.sourceUri
-                    val uriActive = folder.uri != null && sourceUri != null &&
-                        (sourceUri == folder.uri ||
-                            sourceUri.startsWith("${folder.uri}/document") ||
-                            sourceUri.startsWith("${folder.uri}/"))
-                    val nameActive = entry.sourceFolder == folder.name
-                    val pathActive = folder.path != null && entry.sourcePath != null &&
-                        runCatching {
-                            val activePath = File(folder.path).canonicalPath
-                            val sourcePath = File(entry.sourcePath).canonicalPath
-                            sourcePath == activePath || sourcePath.startsWith("$activePath${File.separator}")
-                        }.getOrDefault(false)
-                    uriActive || nameActive || pathActive
+    /**
+     * Explicit safe handler when the user adds or re-adds a source folder.
+     * - When New Files Only is enabled, captures a baseline snapshot of currently present files
+     *   (skipping any files already tracked in `automatic_upload_queue`) so pre-existing files
+     *   are excluded and only NEW files added after selection upload automatically.
+     * - Normal reconciliation never reactivates `paused_source_removed` entries.
+     * - Re-arms OS-level ContentUriTriggers so the new SAF tree URI is registered.
+     */
+    fun onSourceFolderAdded(folder: SourceFolder) {
+        if (!enabled() || !ready()) return
+        scope.launch {
+            try {
+                val db = SyncDatabase.getInstance(appContext)
+                if (newFilesOnly() && !isFolderBaselineInitialized(folder.id)) {
+                    val baselined = captureFolderBaseline(db, folder, skipAlreadyQueued = true)
+                    Log.d(TAG, "Captured New Files Only baseline for folder='${folder.name}' entries=$baselined")
                 }
-                if (!active) {
-                    dao.update(entry.copy(
-                        status = "paused_source_removed",
-                        errorDetails = "Paused: source folder is no longer selected",
-                        completedAt = now
-                    ))
-                    Log.d("AutomaticBackup", "Paused orphaned queue entry name=${entry.fileName}")
-                }
+                BackgroundBackupScheduler.scheduleAll(appContext, replaceContentTrigger = true)
+                registerMonitoring()
+                reconcileFolder(folder, db)
+                enqueueIfEligible(db)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.e(TAG, "Failed handling added folder ${folder.name}", e)
+                BackgroundBackupScheduler.saveDetectionError(appContext, "Folder add failed: ${e.message ?: e::class.java.simpleName}")
             }
         }
     }
 
+    /**
+     * Pauses all active queue entries belonging to [folder] strictly off the main thread,
+     * and only after committing the pause wakes WorkManager if other selected folders
+     * still have pending entries.
+     */
     fun pauseRemovedSourceFolder(folder: SourceFolder) {
         scope.launch {
             try {
-                val dao = SyncDatabase.getInstance(context).automaticUploadQueueDao()
-                val now = System.currentTimeMillis()
-                val removedUri = folder.uri
-                val removedPath = folder.path?.let { runCatching { File(it).canonicalPath }.getOrNull() }
-                for (entry in dao.getAll()) {
-                    if (entry.status !in setOf("pending", "retry", "uploading")) continue
-                    val belongsToRemovedFolder =
-                        (removedUri != null && (
-                            entry.sourceUri == removedUri ||
-                            entry.sourceUri?.startsWith("$removedUri/document") == true ||
-                            entry.sourceUri?.startsWith("$removedUri/") == true ||
-                            entry.sourceFolder == folder.name
-                        )) ||
-                        (removedPath != null && entry.sourcePath != null &&
-                            runCatching {
-                                val path = File(entry.sourcePath).canonicalPath
-                                path == removedPath || path.startsWith("$removedPath${File.separator}")
-                            }.getOrDefault(false)) ||
-                        (entry.sourceFolder == folder.name && entry.sourceUri == null && entry.sourcePath == null)
-                    if (belongsToRemovedFolder) {
-                        dao.update(entry.copy(
-                            status = "paused_source_removed",
-                            errorDetails = "Paused: source folder '${folder.name}' was removed",
-                            completedAt = now
-                        ))
-                        Log.d("AutomaticBackup", "Paused removed-source queue entries name=${entry.fileName}")
+                val db = SyncDatabase.getInstance(appContext)
+                val dao = db.automaticUploadQueueDao()
+                var pausedCount = 0
+                db.runInTransaction {
+                    val activeEntries = dao.getPending()
+                    for (entry in activeEntries) {
+                        if (SourceIdentity.belongsToSourceFolder(entry.sourceUri, entry.sourcePath, folder)) {
+                            dao.pauseEntry(
+                                entry.identityKey,
+                                "Paused: source folder '${folder.name}' was removed"
+                            )
+                            pausedCount++
+                        }
                     }
                 }
+                Log.d(TAG, "Paused $pausedCount entries for removed folder='${folder.name}'")
+                stopObserversForRemovedFolder(folder)
+                // Re-arm OS ContentUriTriggers so the removed folder's SAF URI is no longer watched.
+                if (enabled()) {
+                    BackgroundBackupScheduler.scheduleContentTrigger(appContext, replace = true)
+                }
+                // Re-evaluate remaining selected folders only AFTER the pause transaction commits.
+                enqueueIfEligible(db)
             } catch (e: Exception) {
-                Log.e("AutomaticBackup", "Failed to pause removed-source entries", e)
+                if (e is CancellationException) throw e
+                Log.e(TAG, "Failed to pause removed-source entries", e)
+                saveInitError(e.message ?: e::class.java.simpleName)
             }
         }
-        WorkManager.getInstance(context).cancelUniqueWork(AutomaticUploadWorker.UNIQUE_WORK)
-        AutomaticUploadWorker.enqueue(context)
     }
 
-    private fun reconcilePhysicalTree(root: File) {
-        if (!root.exists() || !root.isDirectory) {
-            Log.w("AutomaticBackup", "Physical reconciliation unavailable name=${root.name}")
-            return
+    private fun stopObserversForRemovedFolder(folder: SourceFolder) {
+        folder.uri?.let { uriStr ->
+            safObservers.remove(uriStr)?.let { observer ->
+                runCatching { appContext.contentResolver.unregisterContentObserver(observer) }
+            }
+        }
+        folder.path?.let { rawPath ->
+            val removedCanonical = SourceIdentity.normalizePath(rawPath)
+            val iterator = fileObservers.entries.iterator()
+            while (iterator.hasNext()) {
+                val (observedPath, observer) = iterator.next()
+                val rel = FolderRelationship.canonicalPathRelation(removedCanonical, observedPath)
+                if (rel == FolderRelationship.Relation.SAME ||
+                    rel == FolderRelationship.Relation.LEFT_CONTAINS_RIGHT
+                ) {
+                    runCatching { observer.stopWatching() }
+                    iterator.remove()
+                }
+            }
+        }
+    }
+
+    /**
+     * Non-destructive pause of active entries outside currently selected folders.
+     * Preserves all completed, failed, suppressed, and already-paused history.
+     */
+    internal fun pauseEntriesOutsideSelectedFolders(db: SyncDatabase) {
+        val dao = db.automaticUploadQueueDao()
+        val selected = SourceFolderStore(appContext).load()
+        var paused = 0
+        db.runInTransaction {
+            val activeEntries = dao.getPending()
+            for (entry in activeEntries) {
+                val isSelected = SourceIdentity.belongsToAnySelectedFolder(
+                    entry.sourceUri,
+                    entry.sourcePath,
+                    selected
+                )
+                if (!isSelected) {
+                    dao.pauseEntry(
+                        entry.identityKey,
+                        "Paused: source folder is no longer selected"
+                    )
+                    paused++
+                }
+            }
+        }
+        if (paused > 0) {
+            Log.d(TAG, "Paused $paused active queue entries outside selected folders")
+        }
+    }
+
+    /**
+     * Non-destructive queue consolidation:
+     * - Backfills `logicalSourceKey` and `backupIdentityHash` on legacy v5 rows.
+     * - Suppresses duplicate active rows (`pending`/`retry`/`uploading`) under one surviving row.
+     * - Suppresses active rows that duplicate an already `completed` row with matching size & second-resolution mtime.
+     * - NEVER deletes rows.
+     * - NEVER marks `completed` rows as failed or suppressed.
+     * - NEVER reactivates `paused_source_removed` rows.
+     */
+    internal fun consolidateQueue(db: SyncDatabase): Int {
+        val dao = db.automaticUploadQueueDao()
+        val deviceUuid = DeviceIdentityManager(appContext).getOrCreateUuid()
+        var suppressed = 0
+        db.runInTransaction {
+            val allEntries = dao.getAll()
+            if (allEntries.isEmpty()) return@runInTransaction
+
+            // 1. Backfill logicalSourceKey / backupIdentityHash on legacy rows safely
+            val normalized = allEntries.map { entry ->
+                val canonical = SourceIdentity.canonicalSourceForEntry(entry)
+                val idHash = entry.backupIdentityHash?.takeIf { it.isNotBlank() }
+                    ?: if (canonical.isNotBlank()) SourceIdentity.backupIdentityHash(deviceUuid, canonical) else null
+                val revKey = entry.revisionKey?.takeIf { it.isNotBlank() }
+                    ?: if (canonical.isNotBlank()) {
+                        SourceIdentity.contentRevisionHash(
+                            deviceUuid, canonical, entry.size, entry.contentHash, entry.lastModified
+                        )
+                    } else null
+                if (canonical != entry.logicalSourceKey || idHash != entry.backupIdentityHash || revKey != entry.revisionKey) {
+                    entry.copy(
+                        logicalSourceKey = canonical,
+                        backupIdentityHash = idHash,
+                        revisionKey = revKey
+                    ).also { dao.update(it) }
+                } else {
+                    entry
+                }
+            }
+
+            // 2. Group by logicalSourceKey and consolidate duplicates non-destructively
+            val byLogicalSource = normalized
+                .filter { it.logicalSourceKey.isNotBlank() }
+                .groupBy { it.logicalSourceKey }
+
+            for ((_, group) in byLogicalSource) {
+                if (group.size <= 1) continue
+
+                val completedRows = group.filter { it.status == QueueStatus.COMPLETED }
+                val activeRows = group.filter { it.status in QueueStatus.ACTIVE_SET }
+                if (activeRows.isEmpty()) continue
+
+                // First suppress any active row that matches an already-completed row (same content revision)
+                val remainingActive = mutableListOf<AutomaticUploadQueueEntry>()
+                for (active in activeRows) {
+                    val matchingCompleted = completedRows.firstOrNull { completed ->
+                        sameRevision(active, completed)
+                    }
+                    if (matchingCompleted != null) {
+                        dao.suppressDuplicate(
+                            duplicateKey = active.identityKey,
+                            keptKey = matchingCompleted.identityKey,
+                            reason = "Suppressed duplicate: already completed as ${matchingCompleted.identityKey}"
+                        )
+                        suppressed++
+                    } else {
+                        remainingActive.add(active)
+                    }
+                }
+
+                // Then if multiple active rows remain for the same logical source, keep the best one
+                if (remainingActive.size > 1) {
+                    val ordered = remainingActive.sortedWith(
+                        compareBy<AutomaticUploadQueueEntry>(
+                            { if (!it.driveFileId.isNullOrBlank()) 0 else 1 },
+                            { if (!it.uploadSessionUri.isNullOrBlank()) 0 else 1 },
+                            {
+                                when (it.status) {
+                                    QueueStatus.UPLOADING -> 0
+                                    QueueStatus.RETRY -> 1
+                                    else -> 2
+                                }
+                            },
+                            { it.createdAt },
+                            { it.identityKey }
+                        )
+                    )
+                    val keeper = ordered.first()
+                    for (dup in ordered.drop(1)) {
+                        dao.suppressDuplicate(
+                            duplicateKey = dup.identityKey,
+                            keptKey = keeper.identityKey,
+                            reason = "Suppressed duplicate: merged under ${keeper.identityKey}"
+                        )
+                        suppressed++
+                    }
+                }
+            }
+        }
+        if (suppressed > 0) {
+            Log.d(TAG, "Consolidated queue non-destructively: suppressed $suppressed duplicate rows")
+        }
+        return suppressed
+    }
+
+    private fun registerMonitoring() {
+        synchronized(registeredMediaUris) {
+            for (uri in MediaStoreUris) {
+                val key = uri.toString()
+                if (registeredMediaUris.add(key)) {
+                    runCatching {
+                        appContext.contentResolver.registerContentObserver(uri, true, mediaObserver)
+                        Log.d(TAG, "MediaStore observer registered uri=$key")
+                    }.onFailure {
+                        registeredMediaUris.remove(key)
+                        Log.w(TAG, "Failed registering MediaStore observer uri=$key", it)
+                    }
+                }
+            }
+        }
+
+        val folders = SourceFolderStore(appContext).load()
+        Log.d(TAG, "Registering observers for selected folders count=${folders.size}")
+        for (folder in folders) {
+            folder.path?.let {
+                val file = File(it)
+                if (file.exists() && file.isDirectory && file.canRead()) {
+                    startPhysicalObserver(file)
+                }
+            }
+            folder.uri?.let {
+                registerSafObserverOnly(Uri.parse(it))
+            }
+        }
+    }
+
+    private fun registerSafObserverOnly(treeUri: Uri) {
+        val key = treeUri.toString()
+        if (safObservers.containsKey(key)) return
+        val observer = object : ContentObserver(debounceHandler) {
+            override fun onChange(selfChange: Boolean) {
+                Log.d(TAG, "SAF provider notification received")
+                scope.launch {
+                    val folder = SourceFolderStore(appContext).load().firstOrNull { it.uri == key } ?: return@launch
+                    val db = SyncDatabase.getInstance(appContext)
+                    scanSafTree(treeUri, folder, db)
+                    enqueueIfEligible(db)
+                }
+            }
+        }
+        runCatching {
+            appContext.contentResolver.registerContentObserver(treeUri, true, observer)
+            safObservers[key] = observer
+            Log.d(TAG, "SAF observer registered (provider notification support may vary)")
+        }.onFailure {
+            Log.w(TAG, "SAF provider does not support ContentObserver; reconciliation will cover it", it)
+        }
+    }
+
+    /**
+     * Single shared reconciliation path used by both in-process triggers and
+     * [SourceFolderReconciliationWorker]. Returns the count of newly queued entries.
+     */
+    internal fun runBackgroundReconciliation(db: SyncDatabase): Int {
+        val folders = SourceFolderStore(appContext).load()
+        var queued = 0
+        for (folder in folders) {
+            queued += reconcileFolder(folder, db)
+        }
+        queued += scanMediaStoreInternal(db, folders)
+        return queued
+    }
+
+    private fun reconcileInternal(db: SyncDatabase) {
+        runBackgroundReconciliation(db)
+    }
+
+    private fun reconcileFolder(folder: SourceFolder, db: SyncDatabase): Int {
+        var queued = 0
+        folder.path?.let { rootPath ->
+            queued += reconcilePhysicalTree(File(rootPath), folder, db)
+        }
+        folder.uri?.let { uriStr ->
+            queued += scanSafTree(Uri.parse(uriStr), folder, db)
+        }
+        return queued
+    }
+
+    private fun reconcilePhysicalTree(root: File, folder: SourceFolder, db: SyncDatabase): Int {
+        if (!root.exists() || !root.isDirectory || !root.canRead()) {
+            Log.w(TAG, "Physical reconciliation unavailable name=${root.name}")
+            return 0
         }
         var count = 0
         root.walkTopDown().onEnter { it.canRead() }.forEach { file ->
             if (file.isFile && file.canRead()) {
-                queuePhysicalFile(file)
-                count++
+                if (enqueuePhysicalFileInternal(file, folder, db)) count++
             }
         }
-        Log.d("AutomaticBackup", "Physical reconciliation found=$count root=${root.name}")
+        Log.d(TAG, "Physical reconciliation queued=$count root=${root.name}")
+        return count
+    }
+
+    private fun baselinePrefKey(folderId: String): String =
+        BASELINE_PREFIX + SourceIdentity.sha256Hex(folderId).take(16)
+
+    internal fun isFolderBaselineInitialized(folderId: String): Boolean =
+        appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(baselinePrefKey(folderId), false)
+
+    internal fun markFolderBaselineInitialized(folderId: String) {
+        appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(baselinePrefKey(folderId), true)
+            .commit()
+    }
+
+    /**
+     * Captures a non-destructive New Files Only baseline for [folder].
+     * When [skipAlreadyQueued] is true, any file already present in `automatic_upload_queue`
+     * keeps its existing queue status untouched and is not excluded by baseline.
+     */
+    internal fun captureFolderBaseline(
+        db: SyncDatabase,
+        folder: SourceFolder,
+        skipAlreadyQueued: Boolean = true,
+        externalStorageRoot: File? = null
+    ): Int {
+        val now = System.currentTimeMillis()
+        val entries = mutableListOf<FolderBaselineEntry>()
+        val queuedSources = if (skipAlreadyQueued) {
+            db.automaticUploadQueueDao().getAll()
+                .map { SourceIdentity.canonicalSourceForEntry(it, externalStorageRoot) }
+                .filter { it.isNotBlank() }
+                .toSet()
+        } else {
+            emptySet()
+        }
+
+        fun collect(uri: String?, path: String?, fileName: String, size: Long, lastModifiedMs: Long) {
+            if (SourceIdentity.isLikelyIncompleteOrTemp(fileName, size)) return
+            val canonical = SourceIdentity.canonicalSource(uri, path, externalStorageRoot)
+            if (canonical.isBlank()) return
+            if (canonical in queuedSources) return
+            val key = SourceIdentity.sha256Hex("${folder.id}|$canonical")
+            entries.add(
+                FolderBaselineEntry(
+                    entryKey = key,
+                    folderId = folder.id,
+                    logicalSourceKey = canonical,
+                    size = size,
+                    lastModified = lastModifiedMs,
+                    baselinedAt = now
+                )
+            )
+        }
+
+        folder.path?.let { rootPath ->
+            val root = File(rootPath)
+            if (root.exists() && root.isDirectory && root.canRead()) {
+                root.walkTopDown().onEnter { it.canRead() }.forEach { file ->
+                    if (file.isFile && file.canRead()) {
+                        collect(null, SourceIdentity.normalizePath(file.path), file.name, file.length(), file.lastModified())
+                    }
+                }
+            }
+        }
+        folder.uri?.let { uriStr ->
+            val root = runCatching { DocumentFile.fromTreeUri(appContext, Uri.parse(uriStr)) }.getOrNull()
+            if (root != null) {
+                fun walk(doc: DocumentFile) {
+                    val children = runCatching { doc.listFiles() }.getOrElse { emptyArray() }
+                    for (child in children) {
+                        if (child.isDirectory) walk(child)
+                        else if (child.isFile) {
+                            val name = child.name ?: continue
+                            collect(child.uri.toString(), null, name, child.length(), child.lastModified())
+                        }
+                    }
+                }
+                walk(root)
+            }
+        }
+
+        if (entries.isNotEmpty()) {
+            db.runInTransaction {
+                db.folderBaselineDao().insertAll(entries)
+            }
+        }
+        markFolderBaselineInitialized(folder.id)
+        return entries.size
     }
 
     private fun ready(): Boolean {
-        val account = AuthManager.getLastSignedInAccount(context)?.email ?: return false
-        val folder = DeviceDriveFolderManager(context).getCached(account) ?: return false
-        return DeviceDriveFolderManager(context).isVerified(account) && folder.id.isNotBlank()
+        val account = AuthManager.getLastSignedInAccount(appContext)?.email ?: return false
+        val folderManager = DeviceDriveFolderManager(appContext)
+        val folder = folderManager.getCached(account) ?: return false
+        return folderManager.isVerified(account) && folder.id.isNotBlank()
     }
 
     private fun startPhysicalObserver(root: File) {
@@ -220,7 +633,7 @@ class AutomaticBackupManager(private val context: Context) {
     }
 
     private fun registerPhysicalDirectory(dir: File) {
-        val path = dir.absolutePath
+        val path = SourceIdentity.normalizePath(dir.path)
         if (fileObservers.containsKey(path)) return
         val mask = FileObserver.CREATE or FileObserver.MODIFY or FileObserver.MOVED_TO or
             FileObserver.MOVED_FROM or FileObserver.DELETE or FileObserver.CLOSE_WRITE
@@ -228,177 +641,478 @@ class AutomaticBackupManager(private val context: Context) {
             override fun onEvent(event: Int, name: String?) {
                 if (name.isNullOrBlank()) return
                 val file = File(dir, name)
-                val eventName = when {
-                    (event and FileObserver.MOVED_TO) != 0 -> "MOVED_TO"
-                    (event and FileObserver.MOVED_FROM) != 0 -> "MOVED_FROM"
-                    (event and FileObserver.DELETE) != 0 -> "DELETE"
-                    (event and FileObserver.CREATE) != 0 -> "CREATE"
-                    (event and FileObserver.MODIFY) != 0 -> "MODIFY"
-                    (event and FileObserver.CLOSE_WRITE) != 0 -> "CLOSE_WRITE"
-                    else -> "OTHER"
+                val eventBits = event and FileObserver.ALL_EVENTS
+                if ((eventBits and FileObserver.DELETE) != 0 || (eventBits and FileObserver.MOVED_FROM) != 0) {
+                    return
                 }
-                Log.d("AutomaticBackup", "FileObserver event=$eventName dir=${dir.name} name=$name")
+                val isInteresting = (eventBits and FileObserver.CREATE) != 0 ||
+                    (eventBits and FileObserver.MODIFY) != 0 ||
+                    (eventBits and FileObserver.CLOSE_WRITE) != 0 ||
+                    (eventBits and FileObserver.MOVED_TO) != 0
+                if (!isInteresting) return
+
                 if (file.isDirectory) {
-                    Log.d("AutomaticBackup", "Directory observer requested=${file.absolutePath}")
                     scope.launch { startPhysicalObserver(file) }
                     return
                 }
-                val handler = handlers.getOrPut(path) { Handler(Looper.getMainLooper()) }
-                handler.removeCallbacksAndMessages(null)
-                handler.postDelayed({
-                    if (file.isFile && file.canRead()) {
-                        Log.d("AutomaticBackup", "File event eligible name=${file.name}")
-                        queuePhysicalFile(file)
-                    }
-                }, 1200)
-            }
-        }
-        observer.startWatching()
-        fileObservers[path] = observer
-        Log.d("AutomaticBackup", "Physical observer registered dir=${dir.name}")
-    }
 
-    private fun queuePhysicalFile(file: File) {
-        scope.launch {
-            if (!file.isFile || !file.canRead()) return@launch
-            val folder = SourceFolderStore(context).load().firstOrNull {
-                it.path != null && (file.absolutePath == File(it.path).absolutePath ||
-                    file.absolutePath.startsWith(File(it.path).canonicalPath + File.separator))
-            } ?: return@launch
-            val account = AuthManager.getLastSignedInAccount(context)?.email ?: return@launch
-            val target = DeviceDriveFolderManager(context).getCached(account)?.id ?: return@launch
-            val mime = android.webkit.MimeTypeMap.getSingleton()
-                .getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
-            val identity = identity("path:${file.canonicalPath}", file.length(), file.lastModified())
-            insertQueue(identity, folder.name, null, file.canonicalPath, file.name, mime, file.length(), file.lastModified(), target)
-        }
-    }
+                val isCloseOrMove = (eventBits and FileObserver.CLOSE_WRITE) != 0 ||
+                    (eventBits and FileObserver.MOVED_TO) != 0
+                val delayMs = if (isCloseOrMove) CLOSE_WRITE_SETTLE_MS else FILE_DEBOUNCE_MS
 
-    private fun startSafObserver(treeUri: Uri) {
-        if (!safObservers.containsKey(treeUri.toString())) {
-            val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
-                override fun onChange(selfChange: Boolean) {
-                    Log.d("AutomaticBackup", "SAF provider notification received")
-                    scanSafTree(treeUri)
-                }
-            }
-            context.contentResolver.registerContentObserver(treeUri, true, observer)
-            safObservers[treeUri.toString()] = observer
-            Log.d("AutomaticBackup", "SAF observer registered; provider support may vary")
-        }
-        scanSafTree(treeUri)
-    }
-
-    private fun scanSafTree(treeUri: Uri) {
-        scope.launch {
-            val root = DocumentFile.fromTreeUri(context, treeUri) ?: return@launch
-            val folderName = root.name ?: treeUri.toString()
-            val account = AuthManager.getLastSignedInAccount(context)?.email ?: return@launch
-            val target = DeviceDriveFolderManager(context).getCached(account)?.id ?: return@launch
-            fun walk(doc: DocumentFile) {
-                for (child in doc.listFiles()) {
-                    if (child.isDirectory) walk(child)
-                    else if (child.isFile) {
-                        val uri = child.uri.toString()
-                        val size = child.length()
-                        val modified = child.lastModified()
-                        val identity = identity("uri:$uri", size, modified)
-                        Log.d("AutomaticBackup", "SAF reconciliation file found name=${child.name ?: "unnamed"}")
-                        insertQueue(identity, folderName, uri, null, child.name ?: "file", child.type ?: "application/octet-stream", size, modified, target)
+                // Per-file debounce so simultaneous files in the same directory never drop each other
+                val fileKey = SourceIdentity.normalizePath(file.path)
+                pendingFileRunnables.remove(fileKey)?.let { debounceHandler.removeCallbacks(it) }
+                val runnable = Runnable {
+                    pendingFileRunnables.remove(fileKey)
+                    scope.launch {
+                        try {
+                            if (!file.isFile || !file.canRead()) return@launch
+                            // Verify file size is non-zero and stable before queueing
+                            val sizeBefore = file.length()
+                            if (sizeBefore <= 0L) return@launch
+                            kotlinx.coroutines.delay(SIZE_STABILITY_CHECK_MS)
+                            if (!file.isFile || !file.canRead() || file.length() != sizeBefore) {
+                                Log.d(TAG, "File still changing; waiting for completion name=$name")
+                                return@launch
+                            }
+                            val selected = SourceFolderStore(appContext).load()
+                            val folder = SourceIdentity.findMatchingSourceFolder(file, selected) ?: return@launch
+                            Log.d(TAG, "Selected-folder match folder=${folder.name} name=${file.name}")
+                            val db = SyncDatabase.getInstance(appContext)
+                            if (enqueuePhysicalFileInternal(file, folder, db)) {
+                                enqueueIfEligible(db)
+                            }
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            Log.w(TAG, "FileObserver event processing failed name=$name", e)
+                        }
                     }
                 }
+                pendingFileRunnables[fileKey] = runnable
+                debounceHandler.postDelayed(runnable, delayMs)
             }
-            walk(root)
-            Log.d("AutomaticBackup", "SAF reconciliation scan complete")
         }
+        runCatching {
+            observer.startWatching()
+            fileObservers[path] = observer
+            Log.d(TAG, "Physical observer registered dir=${dir.name}")
+        }.onFailure {
+            Log.w(TAG, "Failed starting FileObserver dir=${dir.name}", it)
+        }
+    }
+
+    private fun enqueuePhysicalFileInternal(file: File, folder: SourceFolder, db: SyncDatabase): Boolean {
+        if (!file.isFile || !file.canRead()) return false
+        val size = file.length()
+        if (SourceIdentity.isLikelyIncompleteOrTemp(file.name, size)) return false
+        val account = AuthManager.getLastSignedInAccount(appContext)?.email ?: return false
+        val target = DeviceDriveFolderManager(appContext).getCached(account)?.id ?: return false
+        val mime = android.webkit.MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
+        val canonicalPath = SourceIdentity.normalizePath(file.path)
+        return enqueueDiscoveredFile(
+            db = db,
+            sourceFolderName = folder.name,
+            sourceUri = null,
+            sourcePath = canonicalPath,
+            fileName = file.name,
+            mimeType = mime,
+            size = size,
+            lastModifiedMs = file.lastModified(),
+            targetFolderId = target
+        )
+    }
+
+    private fun scanSafTree(treeUri: Uri, folder: SourceFolder, db: SyncDatabase): Int {
+        val root = runCatching { DocumentFile.fromTreeUri(appContext, treeUri) }.getOrNull() ?: return 0
+        val account = AuthManager.getLastSignedInAccount(appContext)?.email ?: return 0
+        val target = DeviceDriveFolderManager(appContext).getCached(account)?.id ?: return 0
+        var queued = 0
+        fun walk(doc: DocumentFile) {
+            val children = runCatching { doc.listFiles() }.getOrElse { emptyArray() }
+            for (child in children) {
+                if (child.isDirectory) {
+                    walk(child)
+                } else if (child.isFile) {
+                    val name = child.name ?: continue
+                    val size = child.length()
+                    if (SourceIdentity.isLikelyIncompleteOrTemp(name, size)) continue
+                    val modified = child.lastModified()
+                    val mime = child.type ?: "application/octet-stream"
+                    if (enqueueDiscoveredFile(
+                            db = db,
+                            sourceFolderName = folder.name,
+                            sourceUri = child.uri.toString(),
+                            sourcePath = null,
+                            fileName = name,
+                            mimeType = mime,
+                            size = size,
+                            lastModifiedMs = modified,
+                            targetFolderId = target
+                        )
+                    ) {
+                        queued++
+                    }
+                }
+            }
+        }
+        walk(root)
+        Log.d(TAG, "SAF reconciliation queued=$queued folder=${folder.name}")
+        return queued
+    }
+
+    private fun scheduleMediaStoreScan() {
+        if (mediaScanPending) return
+        mediaScanPending = true
+        debounceHandler.postDelayed(mediaScanRunnable, FILE_DEBOUNCE_MS)
     }
 
     private fun scanMediaStore() {
         scope.launch {
-            val roots = SourceFolderStore(context).load().mapNotNull {
-                it.path?.let { path -> runCatching { File(path).canonicalPath }.getOrNull() }
+            try {
+                val db = SyncDatabase.getInstance(appContext)
+                val folders = SourceFolderStore(appContext).load()
+                if (scanMediaStoreInternal(db, folders) > 0) {
+                    enqueueIfEligible(db)
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "MediaStore scan failed", e)
             }
-            if (roots.isEmpty()) return@launch
-            val collections = listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
-            for (collection in collections) {
-                context.contentResolver.query(
+        }
+    }
+
+    private fun scanMediaStoreInternal(db: SyncDatabase, folders: List<SourceFolder>): Int {
+        if (folders.isEmpty()) return 0
+        val account = AuthManager.getLastSignedInAccount(appContext)?.email ?: return 0
+        val target = DeviceDriveFolderManager(appContext).getCached(account)?.id ?: return 0
+        Log.d(TAG, "MediaStore scan started folders=${folders.size}")
+        val collections = listOf(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Files.getContentUri("external")
+        )
+        val hasPendingColumn = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q
+        val projection = if (hasPendingColumn) {
+            arrayOf(
+                MediaStore.MediaColumns.DATA,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.MIME_TYPE,
+                MediaStore.MediaColumns.IS_PENDING
+            )
+        } else {
+            arrayOf(
+                MediaStore.MediaColumns.DATA,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.MIME_TYPE
+            )
+        }
+        var queued = 0
+        for (collection in collections) {
+            runCatching {
+                appContext.contentResolver.query(
                     collection,
-                    arrayOf(MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE,
-                        MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.MIME_TYPE),
-                    null, null, "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+                    projection,
+                    null,
+                    null,
+                    "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
                 )?.use { cursor ->
-                    val data = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATA)
-                    val name = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
-                    val size = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
-                    val modified = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
-                    val mime = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
+                    val dataIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                    val nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    val modIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                    val mimeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+                    val pendingIdx = if (hasPendingColumn) cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING) else -1
                     while (cursor.moveToNext()) {
-                        val path = cursor.getString(data)
-                        if (roots.none { path == it || path.startsWith(it + File.separator) }) continue
-                        val file = File(path)
-                        if (!file.isFile) continue
-                        val account = AuthManager.getLastSignedInAccount(context)?.email ?: continue
-                        val target = DeviceDriveFolderManager(context).getCached(account)?.id ?: continue
-                        val identity = identity("path:${file.canonicalPath}", cursor.getLong(size), cursor.getLong(modified) * 1000)
-                        insertQueue(identity, file.parentFile?.name ?: "Media", null, file.canonicalPath,
-                            cursor.getString(name), cursor.getString(mime), cursor.getLong(size), cursor.getLong(modified) * 1000, target)
+                        if (pendingIdx >= 0 && cursor.getInt(pendingIdx) != 0) {
+                            continue // File is still being written by Camera/provider
+                        }
+                        if (dataIdx < 0) continue
+                        val rawPath = cursor.getString(dataIdx) ?: continue
+                        val file = File(rawPath)
+                        val folder = SourceIdentity.findMatchingSourceFolder(file, folders) ?: continue
+                        if (!file.isFile || !file.canRead()) continue
+                        val fileName = if (nameIdx >= 0) cursor.getString(nameIdx) ?: file.name else file.name
+                        val fileSize = if (sizeIdx >= 0) cursor.getLong(sizeIdx).takeIf { it > 0 } ?: file.length() else file.length()
+                        if (SourceIdentity.isLikelyIncompleteOrTemp(fileName, fileSize)) continue
+                        val modSec = if (modIdx >= 0) cursor.getLong(modIdx) else 0L
+                        val modMs = if (modSec > 0) modSec * 1000L else file.lastModified()
+                        val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "application/octet-stream" else "application/octet-stream"
+                        if (enqueueDiscoveredFile(
+                                db = db,
+                                sourceFolderName = folder.name,
+                                sourceUri = null,
+                                sourcePath = SourceIdentity.normalizePath(file.path),
+                                fileName = fileName,
+                                mimeType = mime,
+                                size = fileSize,
+                                lastModifiedMs = modMs,
+                                targetFolderId = target
+                            )
+                        ) {
+                            queued++
+                        }
                     }
                 }
+            }.onFailure {
+                Log.w(TAG, "MediaStore query failed for $collection", it)
             }
         }
+        return queued
     }
 
-    private fun insertQueue(identity: String, sourceFolder: String, uri: String?, path: String?, name: String,
-                             mime: String, size: Long, modified: Long, target: String) {
-        val dao = SyncDatabase.getInstance(context).automaticUploadQueueDao()
-        val canonical = canonicalSource(uri, path)
-        val existing = dao.getAll().firstOrNull { candidate ->
-            val sameCanonical = canonical.isNotBlank() && canonicalSource(candidate.sourceUri, candidate.sourcePath) == canonical
-            sameCanonical && candidate.status in setOf("pending", "retry", "uploading")
-        }
-        if (existing != null) {
-            Log.d("AutomaticBackup", "Duplicate decision active canonical match status=${existing.status} name=$name")
-            return
-        }
-        val completed = dao.getAll().firstOrNull { candidate ->
-            candidate.status == "completed" &&
-                canonical.isNotBlank() &&
-                canonicalSource(candidate.sourceUri, candidate.sourcePath) == canonical &&
-                candidate.lastModified == modified
-        }
-        if (completed != null) {
-            Log.d("AutomaticBackup", "Duplicate decision completed canonical match name=$name")
-            return
-        }
-        Log.d("AutomaticBackup", "Room queue insertion name=$name")
-        dao.insert(AutomaticUploadQueueEntry(identity, sourceFolder, uri, path, name, mime, size, modified,
-            target, "pending", 0, null, System.currentTimeMillis(), null))
-        Log.d("AutomaticBackup", "WorkManager execution requested name=$name")
-        AutomaticUploadWorker.enqueue(context)
-    }
+    /**
+     * Single atomic queue insertion path for ALL discovery sources (FileObserver, MediaStore,
+     * SAF, startup reconciliation, resume reconciliation).
+     *
+     * Returns `true` if a new active queue entry was inserted.
+     */
+    internal fun enqueueDiscoveredFile(
+        db: SyncDatabase,
+        sourceFolderName: String,
+        sourceUri: String?,
+        sourcePath: String?,
+        fileName: String,
+        mimeType: String,
+        size: Long,
+        lastModifiedMs: Long,
+        targetFolderId: String,
+        deviceUuidOverride: String? = null,
+        selectedFoldersOverride: List<SourceFolder>? = null,
+        externalStorageRoot: File? = null,
+        newFilesOnlyOverride: Boolean? = null
+    ): Boolean {
+        if (SourceIdentity.isLikelyIncompleteOrTemp(fileName, size)) return false
 
-    private fun identity(prefix: String, size: Long, modified: Long): String =
-        MessageDigest.getInstance("SHA-256")
-            .digest("$prefix|$size|$modified".toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
+        val selected = selectedFoldersOverride ?: SourceFolderStore(appContext).load()
+        val matchingFolder = selected.firstOrNull { folder ->
+            SourceIdentity.belongsToSourceFolder(sourceUri, sourcePath, folder, externalStorageRoot)
+        } ?: return false
 
-    private fun canonicalSource(uri: String?, path: String?): String {
-        path?.let {
-            return runCatching { "path:${File(it).canonicalPath}" }.getOrDefault("path:$it")
-        }
-        if (uri != null) {
-            runCatching {
-                val raw = Uri.parse(uri).toString()
-                val marker = "document/"
-                val encoded = raw.substringAfter(marker)
-                val documentId = Uri.decode(encoded)
-                if (documentId.startsWith("primary:")) {
-                    return "path:${File(android.os.Environment.getExternalStorageDirectory(), documentId.substringAfter(':')).canonicalPath}"
+        val canonical = SourceIdentity.canonicalSource(sourceUri, sourcePath, externalStorageRoot)
+        if (canonical.isBlank()) return false
+
+        val enforceBaseline = newFilesOnlyOverride ?: newFilesOnly()
+        val deviceUuid = deviceUuidOverride ?: DeviceIdentityManager(appContext).getOrCreateUuid()
+        val backupIdHash = SourceIdentity.backupIdentityHash(deviceUuid, canonical)
+        val revisionHash = SourceIdentity.contentRevisionHash(deviceUuid, canonical, size, null, lastModifiedMs)
+        val identityKey = SourceIdentity.queueIdentityKey(canonical, size, null, lastModifiedMs)
+
+        var inserted = false
+        db.runInTransaction {
+            val dao = db.automaticUploadQueueDao()
+
+            // 0. New Files Only baseline: exclude pre-existing files unchanged since baseline capture.
+            //    Files NOT in baseline (new photos/videos/documents or files moved in after baseline)
+            //    and files modified after baseline (changed size or second-resolution mtime) proceed normally.
+            if (enforceBaseline) {
+                val baseline = db.folderBaselineDao().findByFolderAndSource(matchingFolder.id, canonical)
+                if (baseline != null &&
+                    baseline.size == size &&
+                    toSecond(baseline.lastModified) == toSecond(lastModifiedMs)
+                ) {
+                    Log.d(TAG, "Baseline exclusion folder=${matchingFolder.name} name=$fileName")
+                    return@runInTransaction
                 }
             }
-            return "uri:$uri"
+
+            val existingForSource = dao.findByLogicalSource(canonical)
+
+            // 1. Check active rows (pending / retry / uploading) for this logical source
+            val activeSameSource = existingForSource.firstOrNull { it.status in QueueStatus.ACTIVE_SET }
+            if (activeSameSource != null) {
+                val activeMatchesMeta = activeSameSource.size == size &&
+                    toSecond(activeSameSource.lastModified) == toSecond(lastModifiedMs)
+                if (activeMatchesMeta) {
+                    Log.d(TAG, "Duplicate suppression (active match) name=$fileName status=${activeSameSource.status}")
+                    return@runInTransaction
+                }
+                if (activeSameSource.status == QueueStatus.PENDING) {
+                    // Coalesce updated metadata into the pending row rather than creating a second active row
+                    dao.update(
+                        activeSameSource.copy(
+                            fileName = fileName,
+                            mimeType = mimeType,
+                            size = size,
+                            lastModified = lastModifiedMs,
+                            revisionKey = revisionHash
+                        )
+                    )
+                    Log.d(TAG, "Duplicate suppression (coalesced pending metadata) name=$fileName")
+                    return@runInTransaction
+                }
+                // If actively uploading an older snapshot while file changed, allow new revision row below.
+            }
+
+            // 2. Check completed rows for this logical source
+            val matchingCompleted = existingForSource.firstOrNull { candidate ->
+                candidate.status == QueueStatus.COMPLETED &&
+                    candidate.size == size &&
+                    toSecond(candidate.lastModified) == toSecond(lastModifiedMs)
+            }
+            if (matchingCompleted != null) {
+                Log.d(TAG, "Duplicate suppression (completed match) name=$fileName")
+                return@runInTransaction
+            }
+
+            // 3. Do NOT reactivate paused_source_removed rows during discovery/reconciliation
+            val matchingPaused = existingForSource.firstOrNull { candidate ->
+                candidate.status == QueueStatus.PAUSED_SOURCE_REMOVED &&
+                    candidate.size == size &&
+                    toSecond(candidate.lastModified) == toSecond(lastModifiedMs)
+            }
+            if (matchingPaused != null) {
+                return@runInTransaction
+            }
+
+            // 4. Do NOT endlessly re-queue an identical failed row on every observer tick
+            val matchingFailed = existingForSource.firstOrNull { candidate ->
+                candidate.status == QueueStatus.FAILED &&
+                    candidate.size == size &&
+                    toSecond(candidate.lastModified) == toSecond(lastModifiedMs)
+            }
+            if (matchingFailed != null) {
+                return@runInTransaction
+            }
+
+            // 5. Avoid duplicating identical primary key
+            if (dao.findByIdentity(identityKey) != null) {
+                return@runInTransaction
+            }
+
+            val row = AutomaticUploadQueueEntry(
+                identityKey = identityKey,
+                sourceFolder = sourceFolderName,
+                sourceUri = sourceUri,
+                sourcePath = sourcePath,
+                fileName = fileName,
+                mimeType = mimeType,
+                size = size,
+                lastModified = lastModifiedMs,
+                targetFolderId = targetFolderId,
+                status = QueueStatus.PENDING,
+                retryCount = 0,
+                errorDetails = null,
+                createdAt = System.currentTimeMillis(),
+                completedAt = null,
+                logicalSourceKey = canonical,
+                backupIdentityHash = backupIdHash,
+                revisionKey = revisionHash
+            )
+            inserted = dao.insert(row) != -1L
+            if (inserted) {
+                Log.d(TAG, "New file identified & Room queue insertion folder=${matchingFolder.name} name=$fileName size=$size")
+            }
         }
-        return ""
+        return inserted
+    }
+
+    /**
+     * Records a successful manual upload into the automatic upload queue database so that
+     * subsequent automatic backup discovery recognizes the file as already uploaded.
+     */
+    suspend fun recordManualUploadCompleted(
+        sourceFolderName: String,
+        sourceUri: String?,
+        sourcePath: String?,
+        fileName: String,
+        mimeType: String,
+        size: Long,
+        lastModifiedMs: Long,
+        targetFolderId: String,
+        driveFileId: String,
+        deviceUuid: String,
+        contentSha256: String?
+    ) = withContext(Dispatchers.IO) {
+        val db = SyncDatabase.getInstance(appContext)
+        val canonical = SourceIdentity.canonicalSource(sourceUri, sourcePath)
+        if (canonical.isBlank()) return@withContext
+        val backupIdHash = SourceIdentity.backupIdentityHash(deviceUuid, canonical)
+        val revisionHash = SourceIdentity.contentRevisionHash(deviceUuid, canonical, size, contentSha256, lastModifiedMs)
+        val identityKey = SourceIdentity.queueIdentityKey(canonical, size, null, lastModifiedMs)
+        val now = System.currentTimeMillis()
+        db.runInTransaction {
+            val dao = db.automaticUploadQueueDao()
+            val existing = dao.findByIdentity(identityKey)
+            if (existing != null) {
+                dao.markCompleted(identityKey, driveFileId, contentSha256, now)
+            } else {
+                dao.insert(
+                    AutomaticUploadQueueEntry(
+                        identityKey = identityKey,
+                        sourceFolder = sourceFolderName,
+                        sourceUri = sourceUri,
+                        sourcePath = sourcePath,
+                        fileName = fileName,
+                        mimeType = mimeType,
+                        size = size,
+                        lastModified = lastModifiedMs,
+                        targetFolderId = targetFolderId,
+                        status = QueueStatus.COMPLETED,
+                        retryCount = 0,
+                        errorDetails = null,
+                        createdAt = now,
+                        completedAt = now,
+                        logicalSourceKey = canonical,
+                        contentHash = contentSha256,
+                        driveFileId = driveFileId,
+                        backupIdentityHash = backupIdHash,
+                        revisionKey = revisionHash
+                    )
+                )
+            }
+            // Suppress any duplicate active entries for this exact same logical revision
+            for (active in dao.findActiveByLogicalSource(canonical)) {
+                if (active.identityKey != identityKey && active.size == size &&
+                    toSecond(active.lastModified) == toSecond(lastModifiedMs)
+                ) {
+                    dao.suppressDuplicate(
+                        duplicateKey = active.identityKey,
+                        keptKey = identityKey,
+                        reason = "Suppressed duplicate: completed via manual upload ($driveFileId)"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun enqueueIfEligible(db: SyncDatabase) {
+        if (!enabled() || !ready()) return
+        val selected = SourceFolderStore(appContext).load()
+        val hasEligible = db.automaticUploadQueueDao().getPending().any { entry ->
+            SourceIdentity.belongsToAnySelectedFolder(entry.sourceUri, entry.sourcePath, selected)
+        }
+        if (hasEligible) {
+            AutomaticUploadWorker.enqueue(appContext)
+        }
+    }
+
+    private fun sameRevision(a: AutomaticUploadQueueEntry, b: AutomaticUploadQueueEntry): Boolean {
+        if (!a.contentHash.isNullOrBlank() && !b.contentHash.isNullOrBlank()) {
+            return a.contentHash == b.contentHash
+        }
+        return a.size == b.size && toSecond(a.lastModified) == toSecond(b.lastModified)
+    }
+
+    private fun toSecond(ms: Long): Long = if (ms > 0L) ms / 1000L else 0L
+
+    private fun saveInitError(message: String) {
+        appContext.getSharedPreferences(STATUS_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LAST_INIT_ERROR, message)
+            .apply()
+    }
+
+    private fun clearInitError() {
+        appContext.getSharedPreferences(STATUS_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_LAST_INIT_ERROR)
+            .apply()
     }
 
     private val MediaStoreUris = listOf(

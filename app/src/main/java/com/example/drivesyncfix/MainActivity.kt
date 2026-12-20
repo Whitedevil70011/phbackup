@@ -387,66 +387,94 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshAutomaticBackupStatus() {
-        val enabled = (application as SyncDriveApp).automaticBackupManager.enabled()
+        val automaticManager = (application as SyncDriveApp).automaticBackupManager
+        val enabled = automaticManager.enabled()
         CoroutineScope(Dispatchers.Main).launch {
-            val counts = withContext(Dispatchers.IO) {
+            val status = withContext(Dispatchers.IO) {
                 val dao = db.automaticUploadQueueDao()
                 val selected = sourceFolderStore.load()
-                val activePending = dao.getAll().asSequence().filter { entry ->
-                    entry.status in setOf("pending", "retry", "uploading") &&
-                        selected.any { folder ->
-                            val uriActive = folder.uri != null &&
-                                (entry.sourceUri == folder.uri ||
-                                    entry.sourceUri?.startsWith("${folder.uri}/") == true ||
-                                    entry.sourceFolder == folder.name)
-                            val pathActive = folder.path != null && entry.sourcePath != null &&
-                                runCatching {
-                                    val active = File(folder.path).canonicalPath
-                                    val source = File(entry.sourcePath).canonicalPath
-                                    source == active || source.startsWith("$active${File.separator}")
-                                }.getOrDefault(false)
-                            uriActive || pathActive
-                        }
-                }.map { automaticCanonicalSource(it.sourceUri, it.sourcePath) }.distinct().count()
-                ActiveCounts(activePending, dao.completedCount(), dao.failedCount(), dao.pausedRemovedCount())
+                val activeThreshold = System.currentTimeMillis() - AutomaticUploadWorker.STALE_CLAIM_MS
+                val activePending = dao.getPending().asSequence()
+                    .filter { entry ->
+                        SourceIdentity.belongsToAnySelectedFolder(entry.sourceUri, entry.sourcePath, selected)
+                    }
+                    .map { SourceIdentity.canonicalSourceForEntry(it) }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .count()
+                val uploadingEntry = dao.getActivelyUploading(activeThreshold)
+                val retryCount = dao.retryCount()
+                val lastError = dao.lastErrorEntry()
+                val readiness = BackgroundBackupScheduler.readinessStatus(applicationContext, db)
+                AutomaticStatusSnapshot(
+                    pending = activePending,
+                    uploadingName = uploadingEntry?.fileName,
+                    uploadingCount = dao.activeUploadingCount(activeThreshold),
+                    completed = dao.completedCount(),
+                    failed = dao.failedCount(),
+                    retrying = retryCount,
+                    paused = dao.pausedRemovedCount(),
+                    suppressed = dao.suppressedDuplicateCount(),
+                    lastError = lastError?.let { "${it.fileName}: ${it.errorDetails}" },
+                    readiness = readiness
+                )
             }
-            val uploading = withContext(Dispatchers.IO) {
-                db.automaticUploadQueueDao().getUploading()?.fileName
+            val prefs = getSharedPreferences(AutomaticBackupManager.STATUS_PREFS, Context.MODE_PRIVATE)
+            val initError = prefs.getString(AutomaticBackupManager.KEY_LAST_INIT_ERROR, null)
+            val r = status.readiness
+            val lastScanText = if (r.lastScanAt > 0L) {
+                val formatted = java.text.SimpleDateFormat("HH:mm:ss dd MMM", java.util.Locale.getDefault())
+                    .format(java.util.Date(r.lastScanAt))
+                "$formatted${r.lastScanSummary?.let { " — $it" }.orEmpty()}"
+            } else {
+                "Never"
             }
-            val last = withContext(Dispatchers.IO) {
-                db.automaticUploadQueueDao().lastFinished()?.takeIf { it.status == "completed" }
-            }
-            val prefs = getSharedPreferences("automatic_backup_status", Context.MODE_PRIVATE)
-            val lastName = prefs.getString("last_success", null)
+            val isVivo = Build.MANUFACTURER.contains("vivo", ignoreCase = true) ||
+                Build.BRAND.contains("vivo", ignoreCase = true)
             binding.tvAutomaticBackupStatus.text = buildString {
                 append(if (enabled) "Automatic backup: enabled" else "Automatic backup: disabled")
-                append("\nActive pending: ${counts.pending}  Completed: ${counts.completed}  Failed: ${counts.failed}")
-                append("\nPaused (source removed): ${counts.paused}")
-                uploading?.let { append("\nCurrent upload: $it") }
-                lastName?.let { append("\nLast success: $it") }
-                append("\nMonitoring lasts while app process remains active; force-stop or OS termination can stop observers.")
-            }
-        }
-    }
-
-    private data class ActiveCounts(val pending: Int, val completed: Int, val failed: Int, val paused: Int)
-
-    private fun automaticCanonicalSource(uri: String?, path: String?): String {
-        path?.let {
-            return runCatching { "path:${File(it).canonicalPath}" }.getOrDefault("path:$it")
-        }
-        if (uri != null) {
-            runCatching {
-                val raw = Uri.parse(uri).toString()
-                val documentId = Uri.decode(raw.substringAfter("document/"))
-                if (documentId.startsWith("primary:")) {
-                    return "path:${File(Environment.getExternalStorageDirectory(), documentId.substringAfter(':')).canonicalPath}"
+                append(" | New Files Only: ${if (r.newFilesOnly) "ON" else "OFF"} (${r.baselinedFolderCount} baselined)")
+                append("\nActive pending: ${status.pending}  Uploading: ${status.uploadingCount}  Completed: ${status.completed}")
+                append("\nFailed: ${status.failed}  Retrying: ${status.retrying}")
+                append("\nPaused (source removed): ${status.paused}  Duplicates suppressed: ${status.suppressed}")
+                status.uploadingName?.let { append("\nCurrent upload: $it") }
+                r.lastSuccessName?.let { append("\nLast success: $it") }
+                status.lastError?.let { append("\nLast error: $it") }
+                append("\n\nBackground Backup Readiness:")
+                append("\n• JobScheduler trigger: ${r.jobSchedulerState} (${r.jobSchedulerUriCount} URI(s)")
+                if (r.jobSchedulerFallback) append(", MediaStore fallback")
+                append(")")
+                append("\n• WorkManager content-URI trigger: ${r.contentTriggerState} (${r.monitoredUriCount} URI(s)")
+                if (r.safTriggerFallback) append(", MediaStore fallback")
+                append(")")
+                append("\n• Periodic fallback: ${r.periodicState}")
+                append("\n• SAF folder permissions: ${r.validSafPermissions}/${r.totalSafFolders} valid")
+                append("\n• SAF coverage note: third-party providers may not emit background notifications; reconciliation covers them on resume/periodic fallback.")
+                append("\n• Last background scan: $lastScanText")
+                r.lastDetectionError?.let { append("\n• Last detection error: $it") }
+                initError?.let { append("\n• Startup/reconcile notice: $it") }
+                if (isVivo) {
+                    append("\n• vivo device tip: enable Autostart, allow background activity, set Battery to Unrestricted, and allow background data in App background settings.")
+                } else {
+                    append("\n• For reliable background detection, allow unrestricted battery and background network access in App background settings.")
                 }
+                append("\n• Explicit Android Force Stop halts all scheduled work until you reopen PhotoBackup.")
             }
-            return "uri:$uri"
         }
-        return ""
     }
+
+    private data class AutomaticStatusSnapshot(
+        val pending: Int,
+        val uploadingName: String?,
+        val uploadingCount: Int,
+        val completed: Int,
+        val failed: Int,
+        val retrying: Int,
+        val paused: Int,
+        val suppressed: Int,
+        val lastError: String?,
+        val readiness: BackgroundBackupScheduler.ReadinessStatus
+    )
 
     private fun chooseManualUploadSourceFolder() {
         if (sourceFolders.isEmpty()) {
@@ -519,28 +547,73 @@ class MainActivity : AppCompatActivity() {
         val mime = document?.type ?: contentResolver.getType(uri) ?: "application/octet-stream"
 
         binding.tvManualUploadStatus.text = "$name\nStarting upload..."
+        val modifiedMs = document?.lastModified()?.takeIf { it > 0 } ?: 0L
         CoroutineScope(Dispatchers.Main).launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
+                    val deviceUuid = deviceIdentityManager.getOrCreateUuid()
+                    val canonical = SourceIdentity.canonicalSource(uri.toString(), null)
+                    val openStream: () -> java.io.InputStream = {
+                        contentResolver.openInputStream(uri)
+                            ?: throw java.io.IOException("Could not open selected file")
+                    }
+                    val digests = SourceIdentity.computeDigests(openStream)
+                    val resolvedSize = if (digests.bytesRead > 0) digests.bytesRead else size
+                    val backupIdHash = SourceIdentity.backupIdentityHash(deviceUuid, canonical)
+                    val revisionHash = SourceIdentity.contentRevisionHash(
+                        deviceUuid, canonical, resolvedSize, digests.sha256, modifiedMs
+                    )
+                    val idempotency = UploadIdempotency(
+                        deviceUuid = deviceUuid,
+                        logicalSourceKey = canonical,
+                        backupIdentityHash = backupIdHash,
+                        contentRevisionHash = revisionHash,
+                        contentSha256 = digests.sha256,
+                        contentMd5 = digests.md5
+                    )
                     val uploadManager = DriveUploadManager(applicationContext) {
                         AuthManager.getFreshAccessToken(applicationContext)
                     }
-                    uploadManager.uploadStream(name, size, mime, cached.id, {
-                        contentResolver.openInputStream(uri)
-                            ?: throw java.io.IOException("Could not open selected file")
-                    }) { bytes, total ->
-                        val safeTotal = if (total > 0) total else size
+                    val fileId = uploadManager.uploadStream(
+                        name = name,
+                        size = resolvedSize,
+                        mimeType = mime,
+                        driveFolderId = cached.id,
+                        openStream = openStream,
+                        skipExisting = false,
+                        idempotency = idempotency
+                    ) { bytes, total ->
+                        val safeTotal = if (total > 0) total else resolvedSize
                         runOnUiThread {
                             binding.tvManualUploadStatus.text =
                                 "$name\nUploading ${formatBytes(bytes)} / ${formatBytes(safeTotal)}"
                         }
                     }
+                    val loadedFolders = sourceFolderStore.load()
+                    val folderName = loadedFolders.firstOrNull { f ->
+                        SourceIdentity.belongsToSourceFolder(uri.toString(), null, f)
+                    }?.name ?: "Manual"
+                    (application as SyncDriveApp).automaticBackupManager.recordManualUploadCompleted(
+                        sourceFolderName = folderName,
+                        sourceUri = uri.toString(),
+                        sourcePath = null,
+                        fileName = name,
+                        mimeType = mime,
+                        size = resolvedSize,
+                        lastModifiedMs = modifiedMs,
+                        targetFolderId = cached.id,
+                        driveFileId = fileId,
+                        deviceUuid = deviceUuid,
+                        contentSha256 = digests.sha256
+                    )
+                    fileId
                 }
             }
             result.fold(
                 onSuccess = { fileId ->
                     binding.tvManualUploadStatus.text =
                         "$name\nUpload successful.\nDrive file ID: $fileId"
+                    refreshAutomaticBackupStatus()
                 },
                 onFailure = { error ->
                     if (error is AuthManager.AuthorizationRequiredException) {
@@ -573,21 +646,56 @@ class MainActivity : AppCompatActivity() {
         CoroutineScope(Dispatchers.Main).launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
+                    val deviceUuid = deviceIdentityManager.getOrCreateUuid()
+                    val canonicalPath = SourceIdentity.normalizePath(file.path)
+                    val canonical = SourceIdentity.canonicalSourceFromPath(canonicalPath)
+                    val digests = SourceIdentity.computeDigests { file.inputStream() }
+                    val backupIdHash = SourceIdentity.backupIdentityHash(deviceUuid, canonical)
+                    val revisionHash = SourceIdentity.contentRevisionHash(
+                        deviceUuid, canonical, digests.bytesRead, digests.sha256, file.lastModified()
+                    )
+                    val idempotency = UploadIdempotency(
+                        deviceUuid = deviceUuid,
+                        logicalSourceKey = canonical,
+                        backupIdentityHash = backupIdHash,
+                        contentRevisionHash = revisionHash,
+                        contentSha256 = digests.sha256,
+                        contentMd5 = digests.md5
+                    )
                     val uploadManager = DriveUploadManager(applicationContext) {
                         AuthManager.getFreshAccessToken(applicationContext)
                     }
-                    uploadManager.uploadFile(file, cached.id) { bytes, total ->
+                    val fileId = uploadManager.uploadFile(file, cached.id, idempotency) { bytes, total ->
                         runOnUiThread {
                             binding.tvManualUploadStatus.text =
                                 "${file.name}\nUploading ${formatBytes(bytes)} / ${formatBytes(total)}"
                         }
                     }
+                    val mime = android.webkit.MimeTypeMap.getSingleton()
+                        .getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
+                    val folderName = SourceIdentity.findMatchingSourceFolder(file, sourceFolderStore.load())?.name
+                        ?: file.parentFile?.name ?: "Manual"
+                    (application as SyncDriveApp).automaticBackupManager.recordManualUploadCompleted(
+                        sourceFolderName = folderName,
+                        sourceUri = null,
+                        sourcePath = canonicalPath,
+                        fileName = file.name,
+                        mimeType = mime,
+                        size = digests.bytesRead,
+                        lastModifiedMs = file.lastModified(),
+                        targetFolderId = cached.id,
+                        driveFileId = fileId,
+                        deviceUuid = deviceUuid,
+                        contentSha256 = digests.sha256
+                    )
+                    fileId
                 }
             }
             result.fold(
                 onSuccess = { fileId ->
                     binding.tvManualUploadStatus.text =
                         "${file.name}\nUpload successful.\nDrive file ID: $fileId"
+                    refreshAutomaticBackupStatus()
                 },
                 onFailure = { error ->
                     if (error is AuthManager.AuthorizationRequiredException) {
@@ -665,7 +773,6 @@ class MainActivity : AppCompatActivity() {
         refreshAutomaticBackupStatus()
         val automaticManager = (application as SyncDriveApp).automaticBackupManager
         if (automaticManager.enabled()) {
-            automaticManager.start()
             automaticManager.reconcileNow()
         }
         refreshPairsList()
@@ -1311,8 +1418,7 @@ class MainActivity : AppCompatActivity() {
         refreshSourceFolders()
         val automaticManager = (application as SyncDriveApp).automaticBackupManager
         if (automaticManager.enabled()) {
-            automaticManager.start()
-            automaticManager.reconcileNow()
+            automaticManager.onSourceFolderAdded(candidate)
         }
         Toast.makeText(this, "Folder added successfully.", Toast.LENGTH_LONG).show()
         Log.d("SourceFolderStore", "Folder added and reload verified count=${persisted.size}")
