@@ -363,4 +363,146 @@ class Phase61FastTriggerTest {
         val ourJobs = scheduler.allPendingJobs.filter { it.id == MediaStoreTriggerJobService.JOB_ID }
         assertEquals(1, ourJobs.size)
     }
+
+    @Test
+    fun chooseReconcilePolicyReplacesStaleOrHighAttemptRunningWorkAndKeepsFresh() {
+        val now = 1_700_000_000_000L
+        fun info(state: androidx.work.WorkInfo.State, attempt: Int) = androidx.work.WorkInfo(
+            id = java.util.UUID.randomUUID(),
+            state = state,
+            tags = emptySet(),
+            outputData = androidx.work.Data.EMPTY,
+            progress = androidx.work.Data.EMPTY,
+            runAttemptCount = attempt,
+            generation = 0
+        )
+
+        // Fresh healthy RUNNING -> KEEP (relies on reconcile_rerun_needed loop)
+        assertEquals(
+            androidx.work.ExistingWorkPolicy.KEEP,
+            BackgroundBackupScheduler.chooseReconcilePolicy(
+                existingInfos = listOf(info(androidx.work.WorkInfo.State.RUNNING, attempt = 0)),
+                lastHeartbeatAtMs = now - 5_000L,
+                nowMs = now
+            )
+        )
+        // Stale RUNNING (e.g. process killed without completing) -> REPLACE!
+        assertEquals(
+            androidx.work.ExistingWorkPolicy.REPLACE,
+            BackgroundBackupScheduler.chooseReconcilePolicy(
+                existingInfos = listOf(info(androidx.work.WorkInfo.State.RUNNING, attempt = 0)),
+                lastHeartbeatAtMs = now - (3L * 60L * 1000L),
+                nowMs = now
+            )
+        )
+        // High-attempt zombie RUNNING (like att=5 observed on vivo V2149) -> REPLACE!
+        assertEquals(
+            androidx.work.ExistingWorkPolicy.REPLACE,
+            BackgroundBackupScheduler.chooseReconcilePolicy(
+                existingInfos = listOf(info(androidx.work.WorkInfo.State.RUNNING, attempt = 5)),
+                lastHeartbeatAtMs = now - 1_000L,
+                nowMs = now
+            )
+        )
+        // No active running work -> REPLACE
+        assertEquals(
+            androidx.work.ExistingWorkPolicy.REPLACE,
+            BackgroundBackupScheduler.chooseReconcilePolicy(
+                existingInfos = emptyList(),
+                lastHeartbeatAtMs = now,
+                nowMs = now
+            )
+        )
+    }
+
+    @Test
+    fun buildMediaStoreSelectionEscapesLikeWildcardsAndFiltersPending() {
+        val specialDir = File(fakeStorageRoot, "DCIM/100%_test").apply { mkdirs() }
+        val folder = SourceFolder(
+            id = "id-special",
+            name = "100%_test",
+            path = specialDir.canonicalPath,
+            uri = null
+        )
+        val (selection, args) = manager.buildMediaStoreSelection(listOf(folder), includePendingFilter = true)
+        assertNotNull(selection)
+        assertNotNull(args)
+        assertTrue(selection!!.contains("LIKE ? ESCAPE '\\'"))
+        assertTrue(selection.contains("${MediaStore.MediaColumns.IS_PENDING} = 0"))
+        assertEquals(1, args!!.size)
+        assertTrue(args[0].contains("100\\%\\_test"))
+        assertTrue(args[0].endsWith("%"))
+    }
+
+    @Test
+    fun consolidateQueueSkipsPausedHistoryWhileSuppressingActiveDuplicates() {
+        val dao = db.automaticUploadQueueDao()
+        val pausedCanonical = "path:/sdcard/DCIM/Camera/old_paused.jpg"
+        // Insert paused removed-folder row that already has identity metadata
+        dao.insert(
+            AutomaticUploadQueueEntry(
+                identityKey = "paused-1",
+                sourceFolder = "Camera",
+                sourceUri = null,
+                sourcePath = "/sdcard/DCIM/Camera/old_paused.jpg",
+                fileName = "old_paused.jpg",
+                mimeType = "image/jpeg",
+                size = 500,
+                lastModified = 1000L,
+                targetFolderId = "folder",
+                status = QueueStatus.PAUSED_SOURCE_REMOVED,
+                createdAt = 1L,
+                logicalSourceKey = pausedCanonical,
+                backupIdentityHash = "hash-p",
+                revisionKey = "rev-p"
+            )
+        )
+        // Must NOT be included in getRowsNeedingConsolidation()
+        assertTrue(dao.getRowsNeedingConsolidation().isEmpty())
+
+        // Insert two active duplicates for Camera1
+        val activeCanonical = "path:/sdcard/Camera1/new.jpg"
+        dao.insert(
+            AutomaticUploadQueueEntry(
+                identityKey = "act-1",
+                sourceFolder = "Camera1",
+                sourceUri = null,
+                sourcePath = "/sdcard/Camera1/new.jpg",
+                fileName = "new.jpg",
+                mimeType = "image/jpeg",
+                size = 1000,
+                lastModified = 2000L,
+                targetFolderId = "folder",
+                status = QueueStatus.PENDING,
+                createdAt = 10L,
+                logicalSourceKey = activeCanonical,
+                backupIdentityHash = "hash-a",
+                revisionKey = "rev-a"
+            )
+        )
+        dao.insert(
+            AutomaticUploadQueueEntry(
+                identityKey = "act-2",
+                sourceFolder = "Camera1",
+                sourceUri = null,
+                sourcePath = "/sdcard/Camera1/new.jpg",
+                fileName = "new.jpg",
+                mimeType = "image/jpeg",
+                size = 1000,
+                lastModified = 2000L,
+                targetFolderId = "folder",
+                status = QueueStatus.PENDING,
+                createdAt = 20L,
+                logicalSourceKey = activeCanonical,
+                backupIdentityHash = "hash-a",
+                revisionKey = "rev-a"
+            )
+        )
+
+        val suppressed = manager.consolidateQueue(db)
+        assertEquals(1, suppressed)
+        assertEquals(QueueStatus.PAUSED_SOURCE_REMOVED, dao.findByIdentity("paused-1")?.status)
+        assertEquals(1, dao.pendingCount())
+        assertEquals(1, dao.suppressedDuplicateCount())
+    }
 }

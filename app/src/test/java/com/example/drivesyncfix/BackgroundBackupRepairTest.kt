@@ -213,14 +213,19 @@ class BackgroundBackupRepairTest {
         context.getSharedPreferences(AutomaticBackupManager.PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(AutomaticBackupManager.ENABLED, true).commit()
         BackgroundBackupScheduler.scheduleContentTrigger(context, replace = true, workManager = workManager)
-        val beforeId = workManager.getWorkInfosForUniqueWork(BackgroundBackupScheduler.CONTENT_TRIGGER_WORK).get().single().id
+        val firstId = workManager.getWorkInfosForUniqueWork(BackgroundBackupScheduler.CONTENT_TRIGGER_WORK).get().single().id
 
+        // When previous trigger is still active, worker keeps it armed without churning
         val worker = TestListenableWorkerBuilder<SourceFolderReconciliationWorker>(context).build()
-        val result = worker.doWork()
-        assertEquals(ListenableWorker.Result.success(), result)
+        assertEquals(ListenableWorker.Result.success(), worker.doWork())
+        val activeInfos = workManager.getWorkInfosForUniqueWork(BackgroundBackupScheduler.CONTENT_TRIGGER_WORK).get()
+        assertTrue(activeInfos.any { !it.state.isFinished })
 
-        val afterInfos = workManager.getWorkInfosForUniqueWork(BackgroundBackupScheduler.CONTENT_TRIGGER_WORK).get()
-        assertTrue(afterInfos.any { !it.state.isFinished && it.id != beforeId })
+        // When previous trigger is finished/cancelled, worker self-heals by arming a brand-new trigger
+        workManager.cancelUniqueWork(BackgroundBackupScheduler.CONTENT_TRIGGER_WORK).result.get()
+        assertEquals(ListenableWorker.Result.success(), worker.doWork())
+        val healedInfos = workManager.getWorkInfosForUniqueWork(BackgroundBackupScheduler.CONTENT_TRIGGER_WORK).get()
+        assertTrue(healedInfos.any { !it.state.isFinished && it.id != firstId })
     }
 
     @Test

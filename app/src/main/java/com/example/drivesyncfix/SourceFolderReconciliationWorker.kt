@@ -112,10 +112,11 @@ class SourceFolderReconciliationWorker(
 
         val statusPrefs = appContext.getSharedPreferences(AutomaticBackupManager.STATUS_PREFS, Context.MODE_PRIVATE)
         val manager = AutomaticBackupManager(appContext)
+        BackgroundBackupScheduler.markReconcileHeartbeat(appContext)
 
-        // Immediately re-arm the OS ContentUriTrigger (different unique work name -> safe REPLACE)
-        // so any photo created DURING this scan is not missed.
-        BackgroundBackupScheduler.scheduleContentTrigger(appContext, replace = true)
+        // Ensure the WorkManager ContentUriTrigger stays armed without churning an already-armed
+        // trigger (prevents immediate self-trigger loops right after startup/reconciliation).
+        BackgroundBackupScheduler.scheduleContentTrigger(appContext, replace = false)
 
         try {
             val account = AuthManager.getLastSignedInAccount(appContext)?.email
@@ -150,6 +151,7 @@ class SourceFolderReconciliationWorker(
             var totalQueued = 0
             var passes = 0
             do {
+                BackgroundBackupScheduler.markReconcileHeartbeat(appContext)
                 statusPrefs.edit().putBoolean(BackgroundBackupScheduler.KEY_RERUN_NEEDED, false).commit()
                 passes++
                 manager.pauseEntriesOutsideSelectedFolders(db)

@@ -335,7 +335,7 @@ class MainActivity : AppCompatActivity() {
         runStore.prefs.registerOnSharedPreferenceChangeListener(syncPrefsListener)
         scheduler.prefs.registerOnSharedPreferenceChangeListener(syncPrefsListener)
         binding.btnBackgroundSettings.setOnClickListener {
-            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            showBackgroundSettingsDialog()
         }
 
         binding.btnViewHistory.setOnClickListener {
@@ -429,6 +429,18 @@ class MainActivity : AppCompatActivity() {
             } else {
                 "Never"
             }
+            val lastJobText = if (r.lastJobTriggerAt > 0L) {
+                val formatted = java.text.SimpleDateFormat("HH:mm:ss dd MMM", java.util.Locale.getDefault())
+                    .format(java.util.Date(r.lastJobTriggerAt))
+                "$formatted${r.lastJobTriggerUris?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()}"
+            } else {
+                "None yet"
+            }
+            val batteryText = if (r.ignoringBatteryOptimizations) {
+                "Exempt (Unrestricted)"
+            } else {
+                "Restricted — tap App background settings below"
+            }
             val isVivo = Build.MANUFACTURER.contains("vivo", ignoreCase = true) ||
                 Build.BRAND.contains("vivo", ignoreCase = true)
             binding.tvAutomaticBackupStatus.text = buildString {
@@ -441,9 +453,11 @@ class MainActivity : AppCompatActivity() {
                 r.lastSuccessName?.let { append("\nLast success: $it") }
                 status.lastError?.let { append("\nLast error: $it") }
                 append("\n\nBackground Backup Readiness:")
+                append("\n• Battery optimization: $batteryText")
                 append("\n• JobScheduler trigger: ${r.jobSchedulerState} (${r.jobSchedulerUriCount} URI(s)")
                 if (r.jobSchedulerFallback) append(", MediaStore fallback")
                 append(")")
+                append("\n• Last JobScheduler trigger: $lastJobText")
                 append("\n• WorkManager content-URI trigger: ${r.contentTriggerState} (${r.monitoredUriCount} URI(s)")
                 if (r.safTriggerFallback) append(", MediaStore fallback")
                 append(")")
@@ -454,13 +468,45 @@ class MainActivity : AppCompatActivity() {
                 r.lastDetectionError?.let { append("\n• Last detection error: $it") }
                 initError?.let { append("\n• Startup/reconcile notice: $it") }
                 if (isVivo) {
-                    append("\n• vivo device tip: enable Autostart, allow background activity, set Battery to Unrestricted, and allow background data in App background settings.")
+                    append("\n• vivo V2149 warning: com.vivo.abe can force-stop apps that are not exempted. Enable Battery = Unrestricted, Autostart / Background startup, and Background data in App background settings.")
                 } else {
                     append("\n• For reliable background detection, allow unrestricted battery and background network access in App background settings.")
                 }
                 append("\n• Explicit Android Force Stop halts all scheduled work until you reopen PhotoBackup.")
             }
         }
+    }
+
+    private fun showBackgroundSettingsDialog() {
+        val powerManager = getSystemService(android.os.PowerManager::class.java)
+        val isExempt = powerManager?.isIgnoringBatteryOptimizations(packageName) == true
+        val options = if (isExempt) {
+            arrayOf("Open App Info (Autostart / Background Power)", "Open Battery Optimization Settings")
+        } else {
+            arrayOf("Request Battery Optimization Exemption (Recommended)", "Open App Info (Autostart / Background Power)")
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Background Backup Settings")
+            .setItems(options) { _, which ->
+                val openExemption = (!isExempt && which == 0)
+                val openBatteryList = (isExempt && which == 1)
+                val intent = when {
+                    openExemption -> Intent(
+                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:$packageName")
+                    )
+                    openBatteryList -> Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    else -> Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName")
+                    )
+                }
+                runCatching { startActivity(intent) }.onFailure {
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private data class AutomaticStatusSnapshot(

@@ -339,11 +339,13 @@ class AutomaticBackupManager(private val context: Context) {
         val deviceUuid = DeviceIdentityManager(appContext).getOrCreateUuid()
         var suppressed = 0
         db.runInTransaction {
-            val allEntries = dao.getAll()
-            if (allEntries.isEmpty()) return@runInTransaction
+            // Query only active rows or legacy rows missing identity metadata so we do NOT
+            // scan thousands of untouched `paused_source_removed` historical rows on every trigger.
+            val candidateEntries = dao.getRowsNeedingConsolidation()
+            if (candidateEntries.isEmpty()) return@runInTransaction
 
             // 1. Backfill logicalSourceKey / backupIdentityHash on legacy rows safely
-            val normalized = allEntries.map { entry ->
+            val normalized = candidateEntries.map { entry ->
                 val canonical = SourceIdentity.canonicalSourceForEntry(entry)
                 val idHash = entry.backupIdentityHash?.takeIf { it.isNotBlank() }
                     ?: if (canonical.isNotBlank()) SourceIdentity.backupIdentityHash(deviceUuid, canonical) else null
@@ -364,17 +366,13 @@ class AutomaticBackupManager(private val context: Context) {
                 }
             }
 
-            // 2. Group by logicalSourceKey and consolidate duplicates non-destructively
-            val byLogicalSource = normalized
-                .filter { it.logicalSourceKey.isNotBlank() }
+            // 2. Group active rows by logicalSourceKey and consolidate duplicates non-destructively
+            val activeByLogicalSource = normalized
+                .filter { it.status in QueueStatus.ACTIVE_SET && it.logicalSourceKey.isNotBlank() }
                 .groupBy { it.logicalSourceKey }
 
-            for ((_, group) in byLogicalSource) {
-                if (group.size <= 1) continue
-
-                val completedRows = group.filter { it.status == QueueStatus.COMPLETED }
-                val activeRows = group.filter { it.status in QueueStatus.ACTIVE_SET }
-                if (activeRows.isEmpty()) continue
+            for ((logicalSource, activeRows) in activeByLogicalSource) {
+                val completedRows = dao.findCompletedByLogicalSource(logicalSource)
 
                 // First suppress any active row that matches an already-completed row (same content revision)
                 val remainingActive = mutableListOf<AutomaticUploadQueueEntry>()
@@ -812,16 +810,34 @@ class AutomaticBackupManager(private val context: Context) {
                 MediaStore.MediaColumns.MIME_TYPE
             )
         }
+        val (selection, selectionArgs) = buildMediaStoreSelection(folders, hasPendingColumn)
         var queued = 0
         for (collection in collections) {
-            runCatching {
+            val queried = runCatching {
                 appContext.contentResolver.query(
                     collection,
                     projection,
-                    null,
-                    null,
+                    selection,
+                    selectionArgs,
                     "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
-                )?.use { cursor ->
+                )
+            }.getOrElse { filterError ->
+                // Some MediaProvider builds reject ESCAPE / LIKE clauses on DATA; fall back safely
+                // to an unfiltered query filtered in Kotlin by SourceIdentity.findMatchingSourceFolder.
+                Log.w(TAG, "Filtered MediaStore query rejected for $collection; retrying safe Kotlin filter", filterError)
+                runCatching {
+                    appContext.contentResolver.query(
+                        collection,
+                        projection,
+                        if (hasPendingColumn) "${MediaStore.MediaColumns.IS_PENDING} = 0" else null,
+                        null,
+                        "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+                    )
+                }.onFailure { fallbackError ->
+                    Log.w(TAG, "MediaStore fallback query failed for $collection", fallbackError)
+                }.getOrNull()
+            }
+            queried?.use { cursor ->
                     val dataIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
                     val nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
                     val sizeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
@@ -859,12 +875,41 @@ class AutomaticBackupManager(private val context: Context) {
                         }
                     }
                 }
-            }.onFailure {
-                Log.w(TAG, "MediaStore query failed for $collection", it)
-            }
         }
         return queued
     }
+
+    internal fun buildMediaStoreSelection(
+        folders: List<SourceFolder>,
+        includePendingFilter: Boolean
+    ): Pair<String?, Array<String>?> {
+        val paths = folders.mapNotNull { it.path?.takeIf { p -> p.isNotBlank() }?.let(SourceIdentity::normalizePath) }
+            .distinct()
+        if (paths.isEmpty()) return null to null
+
+        val args = mutableListOf<String>()
+        val pathClauses = paths.map { normalized ->
+            val prefix = normalized.trimEnd(File.separatorChar) + File.separatorChar
+            val hasWildcard = prefix.contains('%') || prefix.contains('_') || prefix.contains('\\')
+            if (hasWildcard) {
+                args.add("${escapeLike(prefix)}%")
+                "${MediaStore.MediaColumns.DATA} LIKE ? ESCAPE '\\'"
+            } else {
+                args.add("$prefix%")
+                "${MediaStore.MediaColumns.DATA} LIKE ?"
+            }
+        }
+        val combinedPaths = "(${pathClauses.joinToString(" OR ")})"
+        val selection = if (includePendingFilter) {
+            "($combinedPaths AND ${MediaStore.MediaColumns.IS_PENDING} = 0)"
+        } else {
+            combinedPaths
+        }
+        return selection to args.toTypedArray()
+    }
+
+    private fun escapeLike(value: String): String =
+        value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
     /**
      * Single atomic queue insertion path for ALL discovery sources (FileObserver, MediaStore,

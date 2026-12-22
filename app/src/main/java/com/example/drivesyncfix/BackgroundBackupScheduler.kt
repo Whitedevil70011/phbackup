@@ -43,6 +43,7 @@ object BackgroundBackupScheduler {
 
     const val KEY_REASON = "trigger_reason"
     const val KEY_RERUN_NEEDED = "reconcile_rerun_needed"
+    const val KEY_LAST_RECONCILE_HEARTBEAT_AT = "last_reconcile_heartbeat_at"
     const val KEY_LAST_SCAN_AT = "last_background_scan_at"
     const val KEY_LAST_SCAN_SUMMARY = "last_background_scan_summary"
     const val KEY_LAST_SCAN_QUEUED = "last_background_scan_queued"
@@ -54,15 +55,20 @@ object BackgroundBackupScheduler {
     internal const val CONTENT_UPDATE_DELAY_SECONDS = 1L
     internal const val CONTENT_MAX_DELAY_SECONDS = 5L
     internal const val MAX_SAF_TRIGGERS = 8
+    internal const val STALE_RECONCILE_MS = 2L * 60L * 1000L
+    internal const val MAX_RECONCILE_ATTEMPTS_BEFORE_REPLACE = 2
 
     data class ReadinessStatus(
         val enabled: Boolean,
         val newFilesOnly: Boolean,
         val baselinedFolderCount: Int,
+        val ignoringBatteryOptimizations: Boolean,
         val jobSchedulerArmed: Boolean,
         val jobSchedulerState: String,
         val jobSchedulerUriCount: Int,
         val jobSchedulerFallback: Boolean,
+        val lastJobTriggerAt: Long,
+        val lastJobTriggerUris: String?,
         val periodicState: String,
         val periodicScheduled: Boolean,
         val contentTriggerState: String,
@@ -239,8 +245,30 @@ object BackgroundBackupScheduler {
     }
 
     /**
-     * Requests a background reconciliation scan without losing bursts that arrive mid-scan.
-     * Persists [KEY_RERUN_NEEDED] so an already-running worker loops once more before exiting.
+     * Decides whether a new reconciliation request should `KEEP` an actively running fresh
+     * worker (relying on [KEY_RERUN_NEEDED]) or `REPLACE` a missing/stale/stuck/retried worker
+     * so triggers can NEVER be silently dropped behind a zombie `RUNNING` WorkSpec.
+     */
+    internal fun chooseReconcilePolicy(
+        existingInfos: List<WorkInfo>,
+        lastHeartbeatAtMs: Long,
+        nowMs: Long
+    ): ExistingWorkPolicy {
+        val activeRunning = existingInfos.firstOrNull { it.state == WorkInfo.State.RUNNING }
+            ?: return ExistingWorkPolicy.REPLACE
+        val heartbeatFresh = lastHeartbeatAtMs > 0L && (nowMs - lastHeartbeatAtMs) < STALE_RECONCILE_MS
+        val healthyAttempts = activeRunning.runAttemptCount < MAX_RECONCILE_ATTEMPTS_BEFORE_REPLACE
+        return if (heartbeatFresh && healthyAttempts) {
+            ExistingWorkPolicy.KEEP
+        } else {
+            ExistingWorkPolicy.REPLACE
+        }
+    }
+
+    /**
+     * Requests a background reconciliation scan without losing bursts that arrive mid-scan
+     * AND without getting permanently blocked behind a stale/stuck `RUNNING` WorkSpec.
+     * Persists [KEY_RERUN_NEEDED] so an actively running healthy worker loops once more.
      */
     fun requestReconciliation(
         context: Context,
@@ -249,19 +277,29 @@ object BackgroundBackupScheduler {
         waitForEnqueue: Boolean = false
     ) {
         val appContext = context.applicationContext
-        appContext.getSharedPreferences(AutomaticBackupManager.STATUS_PREFS, Context.MODE_PRIVATE)
-            .edit()
+        val statusPrefs = appContext.getSharedPreferences(AutomaticBackupManager.STATUS_PREFS, Context.MODE_PRIVATE)
+        statusPrefs.edit()
             .putBoolean(KEY_RERUN_NEEDED, true)
             .commit()
+
+        val existingInfos = runCatching {
+            workManager.getWorkInfosForUniqueWork(RECONCILE_WORK).get()
+        }.getOrDefault(emptyList())
+        val lastHeartbeat = statusPrefs.getLong(KEY_LAST_RECONCILE_HEARTBEAT_AT, 0L)
+        val policy = chooseReconcilePolicy(existingInfos, lastHeartbeat, System.currentTimeMillis())
+
         val operation = workManager.enqueueUniqueWork(
             RECONCILE_WORK,
-            ExistingWorkPolicy.KEEP,
+            policy,
             buildReconcileRequest(reason)
         )
         if (waitForEnqueue) {
             operation.result.get()
         }
-        Log.d(TAG, "Requested background reconciliation reason=$reason waited=$waitForEnqueue")
+        Log.d(
+            TAG,
+            "Requested background reconciliation reason=$reason policy=$policy waited=$waitForEnqueue existing=${existingInfos.map { "${it.state}#${it.runAttemptCount}" }}"
+        )
     }
 
     fun cancelAll(
@@ -337,15 +375,20 @@ object BackgroundBackupScheduler {
             jobArmed -> "Armed (Job ${MediaStoreTriggerJobService.JOB_ID})"
             else -> "Not scheduled"
         }
+        val powerManager = appContext.getSystemService(android.os.PowerManager::class.java)
+        val ignoringBattery = powerManager?.isIgnoringBatteryOptimizations(appContext.packageName) ?: false
 
         return ReadinessStatus(
             enabled = enabled,
             newFilesOnly = newFilesOnly,
             baselinedFolderCount = baselinedFolders,
+            ignoringBatteryOptimizations = ignoringBattery,
             jobSchedulerArmed = jobArmed,
             jobSchedulerState = jobState,
             jobSchedulerUriCount = statusPrefs.getInt(MediaStoreTriggerJobService.KEY_JOB_URI_COUNT, 0),
             jobSchedulerFallback = statusPrefs.getBoolean(MediaStoreTriggerJobService.KEY_JOB_SAF_FALLBACK, false),
+            lastJobTriggerAt = statusPrefs.getLong(MediaStoreTriggerJobService.KEY_LAST_JOB_TRIGGER_AT, 0L),
+            lastJobTriggerUris = statusPrefs.getString(MediaStoreTriggerJobService.KEY_LAST_JOB_TRIGGER_URIS, null),
             periodicState = periodicState,
             periodicScheduled = activePeriodic != null,
             contentTriggerState = triggerState,
@@ -361,11 +404,21 @@ object BackgroundBackupScheduler {
         )
     }
 
-    internal fun saveScanResult(context: Context, queued: Int, summary: String) {
+    internal fun markReconcileHeartbeat(context: Context, nowMs: Long = System.currentTimeMillis()) {
         context.applicationContext
             .getSharedPreferences(AutomaticBackupManager.STATUS_PREFS, Context.MODE_PRIVATE)
             .edit()
-            .putLong(KEY_LAST_SCAN_AT, System.currentTimeMillis())
+            .putLong(KEY_LAST_RECONCILE_HEARTBEAT_AT, nowMs)
+            .commit()
+    }
+
+    internal fun saveScanResult(context: Context, queued: Int, summary: String) {
+        val now = System.currentTimeMillis()
+        context.applicationContext
+            .getSharedPreferences(AutomaticBackupManager.STATUS_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_SCAN_AT, now)
+            .putLong(KEY_LAST_RECONCILE_HEARTBEAT_AT, now)
             .putInt(KEY_LAST_SCAN_QUEUED, queued)
             .putString(KEY_LAST_SCAN_SUMMARY, summary)
             .remove(KEY_LAST_DETECTION_ERROR)

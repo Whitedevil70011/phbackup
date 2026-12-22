@@ -202,6 +202,18 @@ interface AutomaticUploadQueueDao {
     @Query("SELECT * FROM automatic_upload_queue")
     fun getAll(): List<AutomaticUploadQueueEntry>
 
+    /**
+     * Returns only rows that actually need consolidation (active rows or legacy rows
+     * missing logicalSourceKey/backupIdentityHash/revisionKey), avoiding scanning
+     * thousands of untouched `paused_source_removed` historical rows on every trigger.
+     */
+    @Query(
+        "SELECT * FROM automatic_upload_queue " +
+            "WHERE status IN ('pending','retry','uploading') " +
+            "OR logicalSourceKey = '' OR backupIdentityHash IS NULL OR revisionKey IS NULL"
+    )
+    fun getRowsNeedingConsolidation(): List<AutomaticUploadQueueEntry>
+
     @Query("SELECT * FROM automatic_upload_queue WHERE status = 'completed' ORDER BY completedAt DESC LIMIT 1")
     fun lastFinished(): AutomaticUploadQueueEntry?
 
